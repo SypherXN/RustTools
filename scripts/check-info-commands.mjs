@@ -37,9 +37,12 @@ for (const command of ["pop", "status", "time", "map", "team", "deepsea", "ds", 
 }
 assert.match((await run("!POP")).reply, /Pop: 0\/100/);
 assert.match((await run("!status")).reply, /connected.*not listening/);
-assert.match((await run("!time")).reply, /12:30 \(day\).*Night in 5h 30m in-game/);
+const beforeTime = new Date().toISOString().slice(11, 16);
+const timeReply = (await run("!time")).reply;
+assert.match(timeReply, /12:30 \(day\).*Night in 5h 30m in-game · \d{2}:\d{2} UTC$/);
+assert([beforeTime, new Date().toISOString().slice(11, 16)].some(utc => timeReply.endsWith(` · ${utc} UTC`)));
 staleTime = true;
-assert.equal((await run("!time")).reply, "RustTools: Time: 12:30 (day)");
+assert.match((await run("!time")).reply, /^RustTools: Time: 12:30 \(day\) · \d{2}:\d{2} UTC$/);
 staleTime = false;
 gameTime = { time: 23.5, sunrise: 6, sunset: 18 };
 assert.match((await run("!time")).reply, /23:30 \(night\).*Day in 6h 30m in-game/);
@@ -48,13 +51,13 @@ assert.match((await run("!time")).reply, /06:00 \(day\).*Night in 12h 0m in-game
 gameTime = { time: 18, sunrise: 6, sunset: 18 };
 assert.match((await run("!time")).reply, /18:00 \(night\).*Day in 12h 0m in-game/);
 gameTime = { time: 12.5 };
-assert.equal((await run("!time")).reply, "RustTools: Time: 12:30");
+assert.match((await run("!time")).reply, /^RustTools: Time: 12:30 · \d{2}:\d{2} UTC$/);
 gameTime = { time: 12.5, sunrise: 6, sunset: NaN };
 assert.doesNotMatch((await run("!time")).reply, / in .*in-game/);
 gameTime = { time: 12.5, sunrise: 6, sunset: 18, isDay: false };
 assert.doesNotMatch((await run("!time")).reply, / in .*in-game/);
 gameTime = null;
-assert.equal((await run("!time")).reply, "RustTools: Time: unavailable");
+assert.match((await run("!time")).reply, /^RustTools: Time: unavailable · \d{2}:\d{2} UTC$/);
 assert.match((await run("!map")).reply, /Procedural Map.*123.*4000m/);
 assert.match((await run("!team")).reply, /No teammates/);
 members = Array.from({ length: 20 }, (_, i) => ({

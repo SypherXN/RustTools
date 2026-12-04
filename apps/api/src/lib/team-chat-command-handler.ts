@@ -231,7 +231,8 @@ export async function executeTeamChatCommand(
       const minutes = Math.ceil(((target - hour + 24) % 24) * 60);
       countdown = ` · ${time.isDay ? "Night" : "Day"} in ${Math.floor(minutes / 60)}h ${minutes % 60}m in-game`;
     }
-    const reply = `RustTools: Time: ${time.time ? time.time + phase + countdown : "unavailable"}`;
+    const utc = new Date().toISOString().slice(11, 16);
+    const reply = `RustTools: Time: ${time.time ? time.time + phase + countdown : "unavailable"} · ${utc} UTC`;
     return forDiscord(ctx, { reply }, [buildNoticeEmbed(reply, { title: "Time" })]);
   }
   if (infoCommand === "!team") {
