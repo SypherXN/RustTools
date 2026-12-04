@@ -24,7 +24,7 @@ import { isDiscordBlacklisted } from "./discord-blacklist.js";
 import { fetchDeepSeaStatus } from "./deep-sea.js";
 import { sendDiscordDirectMessage } from "./discord-dm.js";
 import { findDiscordUserIdForSendTarget } from "./discord-send-target.js";
-import { getWorldSize, parseInGameTime, parseTeamRoster } from "./rust-data.js";
+import { getWorldSize, parseTeamRoster } from "./rust-data.js";
 import {
   getActiveServerRow,
   promoteTeamLeader,
@@ -54,6 +54,51 @@ function forDiscord(
 ): TeamChatCommandResult {
   if (!ctx.discordUserId) return result;
   return { ...result, embeds };
+}
+
+// ponytail: piecewise-linear rate model from rustconnect.net/guides/how-long-is-night-in-rust
+// (406s/h midday, 43s/h night, 4.5h ramps at sunrise+1h and sunset-1.75h, scaled to dayLengthMinutes);
+// upgrade to per-server calibration from consecutive getTime samples if custom day/night curves matter.
+function estimateIrlMinutesLeft(
+  hour: number,
+  target: number,
+  sunrise: number,
+  sunset: number,
+  dayLengthMinutes: unknown,
+  timeScale: unknown,
+): number | null {
+  if (typeof dayLengthMinutes !== "number" || !Number.isFinite(dayLengthMinutes) || dayLengthMinutes <= 0) {
+    return null;
+  }
+  if (timeScale != null && (typeof timeScale !== "number" || !Number.isFinite(timeScale) || timeScale <= 0)) {
+    return null;
+  }
+
+  const dayMid = (sunrise + sunset) / 2;
+  const morningStart = sunrise + 1 - 2.25;
+  const eveningEnd = sunset - 1.75 + 2.25;
+  const rateAt = (h: number): number => {
+    const u = dayMid + ((((h - dayMid) % 24) + 36) % 24 - 12);
+    const morning = Math.min(1, Math.max(0, (u - morningStart) / 4.5));
+    const evening = Math.min(1, Math.max(0, (eveningEnd - u) / 4.5));
+    return 43 + (406 - 43) * Math.min(morning, evening);
+  };
+
+  const integrate = (start: number, span: number): number => {
+    if (span <= 0) return 0;
+    const steps = Math.max(1, Math.ceil(span * 20));
+    const dh = span / steps;
+    let sum = 0;
+    for (let i = 0; i < steps; i++) {
+      sum += rateAt(start + (i + 0.5) * dh);
+    }
+    return sum * dh;
+  };
+
+  const span = (target - hour + 24) % 24;
+  const totalWeight = integrate(0, 24);
+  if (totalWeight <= 0) return null;
+  return Math.round((integrate(hour, span) / totalWeight) * dayLengthMinutes);
 }
 
 export interface TeamChatCommandContext {
@@ -212,27 +257,35 @@ export async function executeTeamChatCommand(
   if (infoCommand === "!time") {
     let stale = false;
     const raw = await rustPlus.getTime(() => { stale = true; });
-    const time = parseInGameTime(raw ?? {});
-    const phase = time.isDay == null ? "" : time.isDay ? " (day)" : " (night)";
-    const values = raw as { time?: unknown; sunrise?: unknown; sunset?: unknown } | null | undefined;
+    const values = raw as {
+      time?: unknown;
+      isDay?: unknown;
+      sunrise?: unknown;
+      sunset?: unknown;
+      dayLengthMinutes?: unknown;
+      timeScale?: unknown;
+    } | null | undefined;
     const hour = values?.time;
     const sunrise = values?.sunrise;
     const sunset = values?.sunset;
-    let countdown = "";
+    let reply = "RustTools: IRL countdown unavailable";
     if (
       !stale &&
       typeof hour === "number" && Number.isFinite(hour) && hour >= 0 && hour < 24 &&
       typeof sunrise === "number" && Number.isFinite(sunrise) && sunrise >= 0 && sunrise < 24 &&
       typeof sunset === "number" && Number.isFinite(sunset) && sunset >= 0 && sunset < 24 &&
-      sunrise < sunset && typeof time.isDay === "boolean" &&
-      time.isDay === (hour >= sunrise && hour < sunset)
+      sunrise < sunset
     ) {
-      const target = time.isDay ? sunset : sunrise;
-      const minutes = Math.ceil(((target - hour + 24) % 24) * 60);
-      countdown = ` · ${time.isDay ? "Night" : "Day"} in ${Math.floor(minutes / 60)}h ${minutes % 60}m in-game`;
+      const isDay = hour >= sunrise && hour < sunset;
+      if (values?.isDay == null || values.isDay === isDay) {
+        const irlMinutes = estimateIrlMinutesLeft(
+          hour, isDay ? sunset : sunrise, sunrise, sunset, values?.dayLengthMinutes, values?.timeScale,
+        );
+        if (irlMinutes != null) {
+          reply = `RustTools: ${isDay ? "Night" : "Day"} in ${irlMinutes === 0 ? "<1" : `~${irlMinutes}`}m IRL`;
+        }
+      }
     }
-    const utc = new Date().toISOString().slice(11, 16);
-    const reply = `RustTools: Time: ${time.time ? time.time + phase + countdown : "unavailable"} · ${utc} UTC`;
     return forDiscord(ctx, { reply }, [buildNoticeEmbed(reply, { title: "Time" })]);
   }
   if (infoCommand === "!team") {
