@@ -4,7 +4,7 @@ import { rustEntities } from "@rusttools/db";
 import type { RustPlusManager, NotificationService, DiscordNotification } from "@rusttools/rustplus-client";
 import { parseStorageEntityInfo } from "@rusttools/shared";
 import { parseTeamRoster, getActiveServer, resolveWorldSize } from "../lib/rust-data.js";
-import { processTeamRosterWithSettings, enrichTeamApiResponse } from "../lib/team-tracker.js";
+import { processTeamRosterWithSettings, enrichTeamApiResponse, setTeamEventSink } from "../lib/team-tracker.js";
 import { canPromoteViaRustPlus, getActiveServerRow } from "../lib/promote-leader.js";
 import { handleTeamRosterEvents } from "../lib/team-event-store.js";
 import { recordTeamChatMessage } from "../lib/team-chat-buffer.js";
@@ -350,18 +350,22 @@ export function startPhase2Listeners(
 
 const lastAllOfflineByServer = new Map<string, boolean>();
 
+  setTeamEventSink((serverId, newDeaths, newConnections) =>
+    handleTeamRosterEvents(db, notifications, serverId, newDeaths, newConnections),
+  );
+
   rustPlus.eventBus.on("teamChanged", async (event) => {
     try {
       const [activeServer] = await Promise.all([getActiveServerRow(db)]);
       const worldSize = await resolveWorldSize(rustPlus, db);
       const parsed = parseTeamRoster(event.teamInfo, worldSize);
-      const { team, deaths, newDeaths, newConnections } = await processTeamRosterWithSettings(
+      // Events are persisted/announced by the team event sink set below.
+      const { team, deaths, newConnections } = await processTeamRosterWithSettings(
         db,
         event.serverId,
         parsed,
         worldSize,
       );
-      await handleTeamRosterEvents(db, notifications, event.serverId, newDeaths, newConnections);
       const canPromote = await canPromoteViaRustPlus(db, activeServer, team.leaderSteamId);
       notifications.webSocket({
         event: "teamChanged",
@@ -399,7 +403,8 @@ const lastAllOfflineByServer = new Map<string, boolean>();
         lastAllOfflineByServer.set(activeServer.id, allOffline);
         void evaluateTeamPresenceAutomationRules(db, rustPlus, notifications, activeServer.id);
       }
-    } catch {
+    } catch (err) {
+      console.error("[TeamTracker] teamChanged handling failed:", err);
       notifications.webSocket({ event: "teamChanged", payload: null });
     }
   });

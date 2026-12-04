@@ -65,7 +65,9 @@ function recordDeath(
   track.lastDeathTime = deathTime;
   state.members.set(member.steamId, track);
 
-  if (prev != null && prev > 0 && deathTime !== prev) {
+  // prev === null means first observation: baseline only. prev === 0 means the
+  // member was seen with no death yet, so any new death time is a real death.
+  if (prev != null && deathTime !== prev) {
     const event: TeamDeathEvent = {
       steamId: member.steamId,
       name: member.name,
@@ -221,6 +223,9 @@ export function processTeamRoster(
     if (member.deathTime && member.deathTime > 0) {
       const death = recordDeath(state, member, member.deathTime, worldSize, maxDeaths);
       if (death) newDeaths.push(death);
+    } else if (track.lastDeathTime == null) {
+      // Seen with no death yet: baseline at 0 so the first death is logged.
+      track.lastDeathTime = 0;
     }
 
     const { status, afkSince, heading } = inferStatus(member, track, nowSec);
@@ -279,6 +284,36 @@ export function applyTeamTracking(
   };
 }
 
+type TeamEventSink = (
+  serverId: string,
+  newDeaths: TeamDeathEvent[],
+  newConnections: TeamConnectionEvent[],
+) => Promise<void>;
+
+let teamEventSink: TeamEventSink | null = null;
+
+/**
+ * Every roster pass advances shared tracker state, so whichever caller sees a
+ * transition first consumes it. Route all new events through one sink so none
+ * are lost regardless of which caller got there first.
+ */
+export function setTeamEventSink(sink: TeamEventSink | null): void {
+  teamEventSink = sink;
+}
+
+async function dispatchTeamEvents(
+  serverId: string,
+  newDeaths: TeamDeathEvent[],
+  newConnections: TeamConnectionEvent[],
+): Promise<void> {
+  if (!teamEventSink || (newDeaths.length === 0 && newConnections.length === 0)) return;
+  try {
+    await teamEventSink(serverId, newDeaths, newConnections);
+  } catch (err) {
+    console.error("[TeamTracker] Failed to record team events:", err);
+  }
+}
+
 export async function applyTeamTrackingWithSettings(
   db: Database,
   serverId: string | null,
@@ -288,7 +323,9 @@ export async function applyTeamTrackingWithSettings(
   const maxDeaths = serverId
     ? (await getServerNotificationSettings(db, serverId)).teamActivity.deathLogLimit
     : DEFAULT_TEAM_ACTIVITY_SETTINGS.deathLogLimit;
-  return applyTeamTracking(serverId, team, worldSize, maxDeaths);
+  const result = applyTeamTracking(serverId, team, worldSize, maxDeaths);
+  if (serverId) await dispatchTeamEvents(serverId, result.newDeaths, result.newConnections);
+  return result;
 }
 
 export async function processTeamRosterWithSettings(
@@ -298,7 +335,9 @@ export async function processTeamRosterWithSettings(
   worldSize?: number,
 ) {
   const maxDeaths = (await getServerNotificationSettings(db, serverId)).teamActivity.deathLogLimit;
-  return processTeamRoster(serverId, team, worldSize, undefined, maxDeaths);
+  const result = processTeamRoster(serverId, team, worldSize, undefined, maxDeaths);
+  await dispatchTeamEvents(serverId, result.newDeaths, result.newConnections);
+  return result;
 }
 
 export function enrichTeamApiResponse(

@@ -15,7 +15,7 @@ import {
   PromoteLeaderError,
   promoteTeamLeader,
 } from "../lib/promote-leader.js";
-import { persistTeamRosterEvents, listTeamConnectionHistory, listTeamDeathHistory } from "../lib/team-event-store.js";
+import { listTeamConnectionHistory, listTeamDeathHistory } from "../lib/team-event-store.js";
 import { getBufferedTeamChat } from "../lib/team-chat-buffer.js";
 import {
   getActiveNotificationSettings,
@@ -98,14 +98,6 @@ export async function registerServerRoutes(
         parsed,
         worldSize,
       );
-      if (activeServer?.id) {
-        await persistTeamRosterEvents(
-          deps.db,
-          activeServer.id,
-          tracked.newDeaths,
-          tracked.newConnections,
-        );
-      }
       const canPromote = await canPromoteViaRustPlus(
         deps.db,
         activeServer,
@@ -201,12 +193,6 @@ export async function registerServerRoutes(
         activeServer.id,
         refreshed,
         worldSize,
-      );
-      await persistTeamRosterEvents(
-        deps.db,
-        activeServer.id,
-        tracked.newDeaths,
-        tracked.newConnections,
       );
 
       await logAudit(deps.db, {
