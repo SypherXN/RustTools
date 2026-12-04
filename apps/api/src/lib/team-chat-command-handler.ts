@@ -210,9 +210,28 @@ export async function executeTeamChatCommand(
     return forDiscord(ctx, { reply }, [buildNoticeEmbed(reply, { title: map ? "Map" : "Pop" })]);
   }
   if (infoCommand === "!time") {
-    const time = parseInGameTime(await rustPlus.getTime());
+    let stale = false;
+    const raw = await rustPlus.getTime(() => { stale = true; });
+    const time = parseInGameTime(raw ?? {});
     const phase = time.isDay == null ? "" : time.isDay ? " (day)" : " (night)";
-    const reply = `RustTools: Time: ${time.time ? time.time + phase : "unavailable"}`;
+    const values = raw as { time?: unknown; sunrise?: unknown; sunset?: unknown } | null | undefined;
+    const hour = values?.time;
+    const sunrise = values?.sunrise;
+    const sunset = values?.sunset;
+    let countdown = "";
+    if (
+      !stale &&
+      typeof hour === "number" && Number.isFinite(hour) && hour >= 0 && hour < 24 &&
+      typeof sunrise === "number" && Number.isFinite(sunrise) && sunrise >= 0 && sunrise < 24 &&
+      typeof sunset === "number" && Number.isFinite(sunset) && sunset >= 0 && sunset < 24 &&
+      sunrise < sunset && typeof time.isDay === "boolean" &&
+      time.isDay === (hour >= sunrise && hour < sunset)
+    ) {
+      const target = time.isDay ? sunset : sunrise;
+      const minutes = Math.ceil(((target - hour + 24) % 24) * 60);
+      countdown = ` · ${time.isDay ? "Night" : "Day"} in ${Math.floor(minutes / 60)}h ${minutes % 60}m in-game`;
+    }
+    const reply = `RustTools: Time: ${time.time ? time.time + phase + countdown : "unavailable"}`;
     return forDiscord(ctx, { reply }, [buildNoticeEmbed(reply, { title: "Time" })]);
   }
   if (infoCommand === "!team") {

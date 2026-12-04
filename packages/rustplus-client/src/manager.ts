@@ -401,6 +401,7 @@ export class RustPlusManager {
     key: ReadCacheKey,
     fetch: () => Promise<T>,
     isUsable: (value: T) => boolean = () => true,
+    onStale?: () => void,
   ): Promise<T> {
     try {
       return await this.cachedRead(key, fetch);
@@ -411,6 +412,7 @@ export class RustPlusManager {
           `[RustPlus] ${key} failed — serving stale cache:`,
           err instanceof Error ? err.message : err,
         );
+        onStale?.();
         return stale;
       }
       throw err;
@@ -855,15 +857,21 @@ export class RustPlusManager {
     });
   }
 
-  async getTime(): Promise<unknown> {
-    return this.cachedReadWithStale("time", async () => {
-      const conn = this.getActiveConnection();
-      return this.enqueueRustRequest(() =>
-        withRustRetry("getTime", () =>
-          withRustTimeout("getTime", (cb) => conn.client.getTime(cb), (m) => m.response?.time),
-        ),
-      );
-    });
+  /** Calls onStale before returning the fallback, not on a fresh cache hit. */
+  async getTime(onStale?: () => void): Promise<unknown> {
+    return this.cachedReadWithStale(
+      "time",
+      async () => {
+        const conn = this.getActiveConnection();
+        return this.enqueueRustRequest(() =>
+          withRustRetry("getTime", () =>
+            withRustTimeout("getTime", (cb) => conn.client.getTime(cb), (m) => m.response?.time),
+          ),
+        );
+      },
+      undefined,
+      onStale,
+    );
   }
 
   async getMap(): Promise<CachedMap> {
