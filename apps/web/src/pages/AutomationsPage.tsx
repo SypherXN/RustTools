@@ -13,6 +13,7 @@ import type {
 } from "@rusttools/shared";
 import { activeAllAwayFromBaseCondition, formatProximityRadiusMeters, proximityRadiusPatch, resolveProximityRadiusMeters } from "@rusttools/shared";
 import { apiFetch } from "../lib/api";
+import { invalidateApiCache } from "../lib/api-cache";
 import { DeviceMemberPicker } from "../components/DeviceMemberPicker";
 import { DiscordRolePicker } from "../components/DiscordRolePicker";
 import { useCan } from "../hooks/usePermissions";
@@ -1088,6 +1089,7 @@ export function AutomationsPage() {
       method: "POST",
       body: JSON.stringify({ name: newGroupName.trim(), memberEntityIds: [] }),
     });
+    invalidateApiCache("/switch-groups");
     setNewGroupName("");
     await load();
   };
@@ -1105,6 +1107,7 @@ export function AutomationsPage() {
       method: "PATCH",
       body: JSON.stringify({ memberEntityIds }),
     });
+    invalidateApiCache("/switch-groups");
     await load();
   };
 
@@ -1137,6 +1140,7 @@ export function AutomationsPage() {
       method: "PATCH",
       body: JSON.stringify({ automationBase: patch }),
     });
+    invalidateApiCache("/automation-settings");
     setAutomationBase(res.automationBase);
   };
 
@@ -1436,7 +1440,10 @@ export function AutomationsPage() {
                           void apiFetch(`/switch-groups/${group.id}`, {
                             method: "PATCH",
                             body: JSON.stringify({ chatCommand: e.target.value || null }),
-                          }).then(() => load())
+                          }).then(() => {
+                            invalidateApiCache("/switch-groups");
+                            return load();
+                          })
                         }
                       />
                     </label>

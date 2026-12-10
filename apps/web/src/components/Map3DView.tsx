@@ -107,8 +107,18 @@ interface CameraApi {
   focusWorld: (worldX: number, worldY: number) => void;
 }
 
+interface ProcgenOverlayEntry {
+  mesh: THREE.Mesh;
+  material: THREE.MeshBasicMaterial;
+}
+
 interface Map3DRuntime {
   dynamicGroup: THREE.Group;
+  overlayGroup: THREE.Group;
+  terrainGeo: THREE.BufferGeometry;
+  overlayGeo: THREE.BufferGeometry | null;
+  overlayEntries: Partial<Record<keyof MapProcgenLayers, ProcgenOverlayEntry>>;
+  disposed: boolean;
   selectableObjects: SelectableObject[];
   clusterCtx: MapClusterContext;
   requestRender: () => void;
@@ -598,34 +608,37 @@ function addAutomationBase3D(
 async function loadAuthenticatedTexture(
   path: string,
   onLoaded: (texture: THREE.Texture) => void,
+  onError?: () => void,
 ): Promise<void> {
-  const blob = await fetchAuthenticatedBlob(path);
-  if (!blob) return;
+  try {
+    const blob = await fetchAuthenticatedBlob(path);
+    if (!blob) {
+      onError?.();
+      return;
+    }
 
-  const url = URL.createObjectURL(blob);
-  new THREE.TextureLoader().load(
-    url,
-    (texture) => {
-      URL.revokeObjectURL(url);
-      onLoaded(texture);
-    },
-    undefined,
-    () => URL.revokeObjectURL(url),
-  );
+    const url = URL.createObjectURL(blob);
+    new THREE.TextureLoader().load(
+      url,
+      (texture) => {
+        URL.revokeObjectURL(url);
+        onLoaded(texture);
+      },
+      undefined,
+      () => {
+        URL.revokeObjectURL(url);
+        onError?.();
+      },
+    );
+  } catch {
+    onError?.();
+  }
 }
 
-function addProcgenTerrainOverlays3D(
-  scene: THREE.Scene,
+function buildProcgenOverlayGeometry(
   terrainGeo: THREE.BufferGeometry,
   terrain: ProcgenHeightData,
-  layers: MapProcgenLayers,
-  onTextureReady?: () => void,
-): { geometry: THREE.BufferGeometry | null; materials: Array<THREE.MeshBasicMaterial> } {
-  const materials: Array<THREE.MeshBasicMaterial> = [];
-  if (!PROCGEN_OVERLAYS.some((overlay) => layers[overlay.layer])) {
-    return { geometry: null, materials };
-  }
-
+): THREE.BufferGeometry {
   const overlayGeo = terrainGeo.clone();
   const uvs = new Float32Array(terrain.resolution * terrain.resolution * 2);
   for (let z = 0; z < terrain.resolution; z++) {
@@ -637,37 +650,77 @@ function addProcgenTerrainOverlays3D(
     }
   }
   overlayGeo.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+  return overlayGeo;
+}
 
-  let offsetFactor = -1;
+function syncProcgenTerrainOverlays3D(
+  runtime: Map3DRuntime,
+  terrain: ProcgenHeightData,
+  layers: MapProcgenLayers,
+): void {
+  const hasAnyEnabled = PROCGEN_OVERLAYS.some((overlay) => layers[overlay.layer]);
+  if (hasAnyEnabled && !runtime.overlayGeo) {
+    runtime.overlayGeo = buildProcgenOverlayGeometry(runtime.terrainGeo, terrain);
+  }
 
-  for (const overlay of PROCGEN_OVERLAYS) {
-    if (!layers[overlay.layer]) continue;
+  for (let index = 0; index < PROCGEN_OVERLAYS.length; index += 1) {
+    const overlay = PROCGEN_OVERLAYS[index]!;
+    const enabled = layers[overlay.layer];
+    const existing = runtime.overlayEntries[overlay.layer];
+
+    if (!enabled) {
+      if (existing) existing.mesh.visible = false;
+      continue;
+    }
+
+    if (existing) {
+      existing.mesh.visible = true;
+      continue;
+    }
+
+    if (!runtime.overlayGeo) continue;
     const material = new THREE.MeshBasicMaterial({
       transparent: true,
       opacity: 0,
       depthWrite: false,
       polygonOffset: true,
-      polygonOffsetFactor: offsetFactor,
+      polygonOffsetFactor: -(index + 1),
       side: THREE.DoubleSide,
     });
-    void loadAuthenticatedTexture(`/servers/active/map/procgen/overlays/${overlay.id}`, (loaded) => {
-      boostTextureAlpha(loaded, overlay.layer === "buildingBlocked" ? 1.6 : 3.2);
-      loaded.colorSpace = THREE.SRGBColorSpace;
-      loaded.wrapS = THREE.ClampToEdgeWrapping;
-      loaded.wrapT = THREE.ClampToEdgeWrapping;
-      material.map = loaded;
-      material.opacity = overlay.opacity;
-      material.needsUpdate = true;
-      onTextureReady?.();
-    });
-    const mesh = new THREE.Mesh(overlayGeo, material);
-    mesh.renderOrder = 20 + materials.length;
-    scene.add(mesh);
-    materials.push(material);
-    offsetFactor -= 1;
+    const mesh = new THREE.Mesh(runtime.overlayGeo, material);
+    mesh.renderOrder = 20 + index;
+    runtime.overlayGroup.add(mesh);
+    const entry: ProcgenOverlayEntry = { mesh, material };
+    runtime.overlayEntries[overlay.layer] = entry;
+
+    void loadAuthenticatedTexture(
+      `/servers/active/map/procgen/overlays/${overlay.id}`,
+      (loaded) => {
+        if (runtime.disposed) {
+          loaded.dispose();
+          return;
+        }
+        boostTextureAlpha(loaded, overlay.layer === "buildingBlocked" ? 1.6 : 3.2);
+        loaded.colorSpace = THREE.SRGBColorSpace;
+        loaded.wrapS = THREE.ClampToEdgeWrapping;
+        loaded.wrapT = THREE.ClampToEdgeWrapping;
+        material.map = loaded;
+        material.opacity = overlay.opacity;
+        material.needsUpdate = true;
+        runtime.requestRender();
+      },
+      () => {
+        if (runtime.disposed) return;
+        if (runtime.overlayEntries[overlay.layer] === entry) {
+          delete runtime.overlayEntries[overlay.layer];
+          runtime.overlayGroup.remove(mesh);
+          material.dispose();
+        }
+      },
+    );
   }
 
-  return { geometry: overlayGeo, materials };
+  runtime.requestRender();
 }
 
 function pathColor3D(name: string): number {
@@ -744,7 +797,7 @@ function addProcgenPrefabs3D(
 }
 
 export function Map3DView({
-  worldSize,
+  worldSize: _worldSize,
   mapImageSrc,
   transform,
   team,
@@ -839,6 +892,8 @@ export function Map3DView({
 
     const dynamicGroup = new THREE.Group();
     scene.add(dynamicGroup);
+    const overlayGroup = new THREE.Group();
+    scene.add(overlayGroup);
 
     const camera = new THREE.PerspectiveCamera(50, mount.clientWidth / mount.clientHeight, 1, worldSize * 6);
     const persisted = cameraPersistRef.current;
@@ -896,13 +951,6 @@ export function Map3DView({
     if (water) scene.add(water);
 
     addCardinalLabels(scene, worldSize, heightData.maxHeight + 120);
-    const procgenOverlays = addProcgenTerrainOverlays3D(
-      scene,
-      terrainGeo,
-      heightData,
-      procgenLayers,
-      requestRender,
-    );
 
     let dragMode: "orbit" | "pan" | null = null;
     let lastX = 0;
@@ -946,12 +994,18 @@ export function Map3DView({
     updateCamera();
     saveCamera();
 
-    runtimeRef.current = {
+    const runtime: Map3DRuntime = {
       dynamicGroup,
+      overlayGroup,
+      terrainGeo,
+      overlayGeo: null,
+      overlayEntries: {},
+      disposed: false,
       selectableObjects: [],
       clusterCtx: { team: [], monuments: [], layers },
       requestRender,
     };
+    runtimeRef.current = runtime;
 
     cameraApiRef.current = {
       focusWorld: (worldX: number, worldY: number) => {
@@ -1123,6 +1177,7 @@ export function Map3DView({
     return () => {
       saveCamera();
       cameraApiRef.current = null;
+      runtime.disposed = true;
       runtimeRef.current = null;
       cancelAnimationFrame(frameId);
       window.removeEventListener("resize", onResize);
@@ -1133,20 +1188,36 @@ export function Map3DView({
       renderer.domElement.removeEventListener("click", onClick);
       renderer.domElement.removeEventListener("contextmenu", onContextMenu);
       clearGroup(dynamicGroup);
+      overlayGroup.clear();
+      for (const entry of Object.values(runtime.overlayEntries)) {
+        if (!entry) continue;
+        entry.material.map?.dispose();
+        entry.material.dispose();
+      }
+      runtime.overlayGeo?.dispose();
       terrainGeo.dispose();
       terrainMaterial.dispose();
       waterGeo?.dispose();
       if (water) (water.material as THREE.Material).dispose();
-      procgenOverlays.geometry?.dispose();
-      for (const material of procgenOverlays.materials) {
-        material.map?.dispose();
-        material.dispose();
-      }
       texture?.dispose();
       renderer.dispose();
       mount.removeChild(renderer.domElement);
     };
-  }, [heightData, worldSize, mapImageSrc, transform, procgenLayers]);
+  }, [heightData, mapImageSrc, transform]);
+
+  useEffect(() => {
+    const runtime = runtimeRef.current;
+    if (!runtime || !heightData) return;
+    syncProcgenTerrainOverlays3D(runtime, heightData, procgenLayers);
+  }, [
+    heightData,
+    sceneReady,
+    procgenLayers.buildingBlocked,
+    procgenLayers.heatmapOres,
+    procgenLayers.heatmapHqm,
+    procgenLayers.heatmapStones,
+    procgenLayers.heatmapSulfur,
+  ]);
 
   useEffect(() => {
     const runtime = runtimeRef.current;
@@ -1179,6 +1250,7 @@ export function Map3DView({
     runtime.requestRender();
   }, [
     heightData,
+    sceneReady,
     team,
     monuments,
     layers,

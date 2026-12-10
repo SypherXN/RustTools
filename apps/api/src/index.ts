@@ -6,12 +6,12 @@ import websocket from "@fastify/websocket";
 import path from "node:path";
 import fs from "node:fs";
 import { createDatabase, resolveDatabasePath, runMigrations } from "@rusttools/db";
-import { users } from "@rusttools/db";
-import { eq } from "drizzle-orm";
+import { users, sessions } from "@rusttools/db";
+import { and, eq, gt } from "drizzle-orm";
 import { createNotificationService, RustPlusManager } from "@rusttools/rustplus-client";
 import { env, assertProductionDiscordGuildId, assertProductionDiscordRoles, assertProductionInternalApiKey, assertProductionRustPlusPairing, assertProductionSecrets } from "./config.js";
 import { getSessionUser } from "./lib/auth.js";
-import { hasDiscordCapability } from "./lib/discord-permissions.js";
+import { resolveUserPermissions } from "./lib/discord-permissions.js";
 import { isUserBlocked } from "./lib/user-access.js";
 import { consumeWsToken } from "./lib/ws-tokens.js";
 import { registerRoutes } from "./routes/index.js";
@@ -42,6 +42,17 @@ async function main() {
   runMigrations(env.databaseUrl);
   const db = createDatabase(`file:${dbPath}`);
   const wsHub = new WsHub();
+
+  // Authoritative session check for one-use WS tokens so logout/blacklist/delete
+  // immediately invalidates any previously minted token.
+  const hasLiveSession = async (userId: string): Promise<boolean> => {
+    const [session] = await db
+      .select({ id: sessions.id })
+      .from(sessions)
+      .where(and(eq(sessions.userId, userId), gt(sessions.expiresAt, new Date())))
+      .limit(1);
+    return Boolean(session);
+  };
 
   const notifications = createNotificationService({
     discord: async (notification) => {
@@ -75,37 +86,88 @@ async function main() {
   await app.register(websocket);
 
   app.get("/ws", { websocket: true }, async (socket, request) => {
-    const query = request.query as { token?: string };
-    let user = await getSessionUser(db, request);
+    // Capture the global revocation watermark before any identity await. If the
+    // user is revoked (logout/blacklist/deletion) while we authenticate, the final
+    // synchronous check below refuses admission.
+    const watermarkAtConnect = wsHub.currentWatermark();
 
-    if (!user && query.token) {
-      const userId = consumeWsToken(query.token);
-      if (userId) {
-        const [row] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        user = row ?? null;
+    // Synchronous lifecycle guard; removed on every exit path in `finally` so we
+    // do not leak listeners once admitted or rejected.
+    let live = socket.readyState === 1;
+    const markDead = () => {
+      live = false;
+    };
+    socket.on("close", markDead);
+    socket.on("error", markDead);
+    const detachGuard = () => {
+      socket.off("close", markDead);
+      socket.off("error", markDead);
+    };
+
+    try {
+      const query = request.query as { token?: string };
+      let user = await getSessionUser(db, request);
+
+      if (!user && query.token) {
+        const userId = consumeWsToken(query.token);
+        if (userId) {
+          const [row] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+          // Keep the live-session guard for one-use tokens — logout/blacklist
+          // delete sessions, so a consumed token cannot authorize a socket alone.
+          user = row && (await hasLiveSession(userId)) ? row : null;
+        }
       }
-    }
 
-    if (!user) {
-      socket.close(4401, "Unauthorized");
-      return;
-    }
+      if (!user) {
+        socket.close(4401, "Unauthorized");
+        return;
+      }
 
-    if (!(await hasDiscordCapability(user.discordId, "view"))) {
-      socket.close(4403, "Forbidden");
-      return;
-    }
+      if (!live) return;
 
-    if (await isUserBlocked(db, user)) {
-      socket.close(4403, "Forbidden");
-      return;
-    }
+      // Resolve permissions once — the hub filters frames against this snapshot
+      // and never re-queries Discord per broadcast.
+      const permissions = await resolveUserPermissions(user.discordId);
+      if (!permissions.view) {
+        socket.close(4403, "Forbidden");
+        return;
+      }
 
-    wsHub.add(socket);
-    socket.send(JSON.stringify({ event: "connected", payload: { ok: true } }));
+      if (await isUserBlocked(db, user)) {
+        socket.close(4403, "Forbidden");
+        return;
+      }
+
+      // Final synchronous eligibility check: after every await, immediately before
+      // registration, with no await in between.
+      if (!live || socket.readyState !== 1) return;
+      if (wsHub.isRevokedSince(user.id, watermarkAtConnect)) {
+        socket.close(4401, "Unauthorized");
+        return;
+      }
+
+      // add() re-applies the same predicate at the registration point.
+      const admitted = wsHub.add(socket, {
+        userId: user.id,
+        permissions: {
+          view: permissions.view,
+          switch: permissions.switch,
+          admin: permissions.admin,
+        },
+        sinceWatermark: watermarkAtConnect,
+      });
+      if (!admitted) {
+        socket.close(4401, "Unauthorized");
+        return;
+      }
+
+      socket.send(JSON.stringify({ event: "connected", payload: { ok: true } }));
+    } finally {
+      detachGuard();
+    }
   });
 
-  await registerRoutes(app, { db, rustPlus });
+  await registerRoutes(app, { db, rustPlus, wsHub });
 
   rustPlus.startConnectionWatchdog();
 

@@ -15,6 +15,7 @@ import {
   removeDiscordBlacklistEntry,
 } from "../lib/discord-blacklist.js";
 import { revokeBlockedUserAccess } from "../lib/user-access.js";
+import type { WsHub } from "../services/ws-hub.js";
 import {
   assertGuildAllowed,
   bindDiscordChannel,
@@ -64,7 +65,7 @@ async function requireInternalBotAccess(
 
 export async function registerInternalRoutes(
   app: FastifyInstance,
-  deps: { db: Database; rustPlus: RustPlusManager },
+  deps: { db: Database; rustPlus: RustPlusManager; wsHub: WsHub },
 ): Promise<void> {
   app.addHook("preHandler", async (request, reply) => {
     if (!request.url.startsWith("/internal/")) return;
@@ -510,6 +511,7 @@ export async function registerInternalRoutes(
       await revokeBlockedUserAccess(deps.db, {
         discordId: entry.discordId,
         steamId: entry.steamId,
+        wsHub: deps.wsHub,
       });
 
       await logAudit(deps.db, {

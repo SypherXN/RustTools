@@ -417,7 +417,7 @@ Per-device aliases and switch group aliases are configured on the **Devices** an
 - **Auto DB migrations** — compiled `node packages/db/dist/migrate.js` runs before the API on container start (20 migrations through `0018`)
 - **Caddy API proxy** — HTTPS terminates at Caddy and forwards `/admin/*`, `/auth/*`, `/automation-*`, `/cameras/*`, `/device-library*`, `/devices*`, `/health`, `/push/*`, `/servers*`, `/storage*`, `/switch-groups*`, `/vending/*`, `/ws`, and related routes to the API
 - **GitHub Pages build** — requires repository variable `VITE_API_URL`; frontend falls back to `/api` only in local dev
-- **Startup order** — stored Rust+ servers reconnect before phase-2 listeners restore switch revert timers and live subscriptions
+- **Startup order** — phase-2 listeners start first, then the stored Rust+ server reconnects. Pending switch reverts are restored only once that server is the live connection: after activation and the wipe check on a manual or startup connect, and on every automatic reconnect. A revert that fails stays queued (a few capped retries while connected, then the next reconnect) instead of being dropped
 - **Smoke tests** — `npm run test:smoke` (API health, auth, routes; optional live Rust+ checks when configured)
 
 ---

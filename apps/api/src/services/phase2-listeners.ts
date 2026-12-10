@@ -206,17 +206,21 @@ export function startPhase2Listeners(
     const alarmTitle = entityName ? `Raid Alert — ${entityName}` : (event.title ?? "Raid Alert");
 
     if (settings.smartAlarm.discord) {
-      const channel = await resolveDiscordAlarmChannelId(db);
-      if (channel) {
-        await notifications.discord({
-          channelId: channel,
-          content: buildDiscordPingContent(alarmText, ping),
-          embed: {
-            title: alarmTitle,
-            description: alarmText,
-            color: 0xf07178,
-          },
-        });
+      try {
+        const channel = await resolveDiscordAlarmChannelId(db);
+        if (channel) {
+          await notifications.discord({
+            channelId: channel,
+            content: buildDiscordPingContent(alarmText, ping),
+            embed: {
+              title: alarmTitle,
+              description: alarmText,
+              color: 0xf07178,
+            },
+          });
+        }
+      } catch (err) {
+        console.error("[SmartAlarm] Discord delivery failed:", err);
       }
     }
 
@@ -572,9 +576,11 @@ const lastAllOfflineByServer = new Map<string, boolean>();
     },
   });
 
-  void getActiveServer(db).then((server) => {
-    if (server) {
-      void restorePendingSwitchJobs(db, rustPlus, server.id);
-    }
-  });
+  // Phase 2 starts before the stored server reconnects, so there is nothing to
+  // restore yet. Restore whenever a connection comes up (including automatic
+  // reconnects). Explicit activation restores itself after its wipe check; until
+  // then the scheduler's hold keeps this event from sending anything.
+  rustPlus.eventBus.on("connectionRestored", (event) =>
+    restorePendingSwitchJobs(db, rustPlus, event.serverId),
+  );
 }

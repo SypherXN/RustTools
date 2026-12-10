@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import type { AuthUserResponse } from "@rusttools/shared";
 import { apiFetch } from "../lib/api";
+import { invalidateApiCache } from "../lib/api-cache";
 import { demoUser, isDemoMode } from "../lib/demo";
 
 interface AuthContextValue {
@@ -43,7 +44,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(demoUser);
       return;
     }
-    await apiFetch("/auth/logout", { method: "POST" });
+    try {
+      await apiFetch("/auth/logout", { method: "POST" });
+    } finally {
+      invalidateApiCache();
+    }
     setUser(null);
   };
 

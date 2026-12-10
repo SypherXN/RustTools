@@ -29,6 +29,16 @@ type CacheEntry = { at: number; value: unknown };
 
 const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, Promise<unknown>>();
+let globalEpoch = 0;
+const keyEpochs = new Map<string, number>();
+
+function bumpKeyEpoch(key: string): void {
+  keyEpochs.set(key, (keyEpochs.get(key) ?? 0) + 1);
+}
+
+function isCurrentEpoch(key: string, startGlobalEpoch: number, startKeyEpoch: number): boolean {
+  return globalEpoch === startGlobalEpoch && (keyEpochs.get(key) ?? 0) === startKeyEpoch;
+}
 
 function cacheKey(path: string, init?: RequestInit): string {
   const method = init?.method ?? "GET";
@@ -106,24 +116,38 @@ function storeEntry(key: string, value: unknown): void {
   persistToSession(key, entry);
 }
 
-function revalidateInBackground<T>(key: string, fetcher: () => Promise<T>): void {
-  if (inflight.has(key)) return;
+function startInflightFetch<T>(key: string, fetcher: () => Promise<T>): Promise<T> {
+  const startGlobalEpoch = globalEpoch;
+  const startKeyEpoch = keyEpochs.get(key) ?? 0;
 
-  const promise = fetcher()
+  const promise: Promise<T> = fetcher()
     .then((value) => {
-      storeEntry(key, value);
+      if (isCurrentEpoch(key, startGlobalEpoch, startKeyEpoch)) {
+        storeEntry(key, value);
+      }
       return value;
     })
     .catch((err) => {
-      const hit = getEntry(key);
-      if (hit) return hit.value as T;
+      if (isCurrentEpoch(key, startGlobalEpoch, startKeyEpoch)) {
+        const stale = getEntry(key);
+        if (stale) return stale.value as T;
+      }
       throw err;
     })
     .finally(() => {
-      inflight.delete(key);
+      if (inflight.get(key) === promise) {
+        inflight.delete(key);
+      }
     });
 
   inflight.set(key, promise);
+  return promise;
+}
+
+function revalidateInBackground<T>(key: string, fetcher: () => Promise<T>): void {
+  if (inflight.has(key)) return;
+  const promise = startInflightFetch(key, fetcher);
+  promise.catch(() => {});
 }
 
 export function peekApiCache<T>(path: string, init?: RequestInit): { value: T; fetchedAt: number } | null {
@@ -168,32 +192,25 @@ export async function cachedApiFetch<T>(
   const pending = inflight.get(key);
   if (pending) return pending as Promise<T>;
 
-  const promise = fetcher()
-    .then((value) => {
-      storeEntry(key, value);
-      inflight.delete(key);
-      return value;
-    })
-    .catch((err) => {
-      inflight.delete(key);
-      const stale = getEntry(key);
-      if (stale) return stale.value as T;
-      throw err;
-    });
-
-  inflight.set(key, promise);
-  return promise;
+  return startInflightFetch(key, fetcher);
 }
 
 export function invalidateApiCache(prefix?: string): void {
   if (!prefix) {
+    globalEpoch += 1;
     cache.clear();
+    inflight.clear();
+    keyEpochs.clear();
     if (typeof sessionStorage !== "undefined") {
-      for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
-        const k = sessionStorage.key(i);
-        if (k?.startsWith(SESSION_PREFIX)) {
-          sessionStorage.removeItem(k);
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+          const k = sessionStorage.key(i);
+          if (k?.startsWith(SESSION_PREFIX)) {
+            sessionStorage.removeItem(k);
+          }
         }
+      } catch {
+        /* ignore */
       }
     }
     return;
@@ -203,6 +220,27 @@ export function invalidateApiCache(prefix?: string): void {
     if (key.includes(prefix)) {
       cache.delete(key);
       removeFromSession(key);
+      bumpKeyEpoch(key);
+    }
+  }
+
+  for (const key of [...inflight.keys()]) {
+    if (key.includes(prefix)) {
+      inflight.delete(key);
+      bumpKeyEpoch(key);
+    }
+  }
+
+  if (typeof sessionStorage !== "undefined") {
+    try {
+      for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+        const k = sessionStorage.key(i);
+        if (k?.startsWith(SESSION_PREFIX) && k.slice(SESSION_PREFIX.length).includes(prefix)) {
+          sessionStorage.removeItem(k);
+        }
+      }
+    } catch {
+      /* ignore */
     }
   }
 }

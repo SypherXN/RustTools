@@ -100,9 +100,10 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         }
       };
 
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         setConnected(false);
         if (cancelled) return;
+        if (event.code === 4401 || event.code === 4403) return;
         reconnectTimer = setTimeout(() => {
           void connect();
         }, 5_000);

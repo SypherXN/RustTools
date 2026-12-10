@@ -5,6 +5,7 @@ import { pushSubscriptions, sessions, users } from "@rusttools/db";
 import { env } from "../config.js";
 import { clearAuthCookies } from "./auth.js";
 import { isDiscordBlacklisted } from "./discord-blacklist.js";
+import { revokeWsTokens } from "./ws-tokens.js";
 
 type UserRow = typeof users.$inferSelect;
 
@@ -37,7 +38,11 @@ export async function rejectIfBlocked(
 /** End active sessions and push subscriptions for users matching a block entry. */
 export async function revokeBlockedUserAccess(
   db: Database,
-  opts: { discordId?: string | null; steamId?: string | null },
+  opts: {
+    discordId?: string | null;
+    steamId?: string | null;
+    wsHub?: { revokeUser(userId: string): void };
+  },
 ): Promise<number> {
   const discordId = opts.discordId?.trim();
   const steamId = opts.steamId?.trim();
@@ -55,6 +60,9 @@ export async function revokeBlockedUserAccess(
   for (const user of matched) {
     await db.delete(sessions).where(eq(sessions.userId, user.id));
     await db.delete(pushSubscriptions).where(eq(pushSubscriptions.userId, user.id));
+    // DB revocation is committed above; now synchronously drop live state.
+    revokeWsTokens(user.id);
+    opts.wsHub?.revokeUser(user.id);
   }
 
   return matched.length;

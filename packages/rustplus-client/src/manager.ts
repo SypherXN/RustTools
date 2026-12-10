@@ -127,6 +127,16 @@ export interface RustPlusManagerOptions {
   onFcmNotification?: (notification: ParsedFcmNotification) => void;
 }
 
+/**
+ * Optional binding for a queued entity request. `serverId` makes the request
+ * fail rather than run against whichever server is active when it is finally
+ * sent; `signal` drops it if the caller cancels before the send (or a retry).
+ */
+export interface RustRequestTarget {
+  serverId?: string;
+  signal?: AbortSignal;
+}
+
 interface ActiveConnection {
   credentials: ServerCredentials;
   client: InstanceType<typeof RustPlus>;
@@ -298,13 +308,19 @@ export class RustPlusManager {
   private readInflight = new Map<ReadCacheKey, Promise<unknown>>();
   private entityInfoCache = new Map<number, { at: number; value: unknown }>();
   /** Rust+ websocket handles one request poorly when several are in flight. */
-  private rustQueue: Array<{ priority: number; run: () => Promise<void> }> = [];
+  private rustQueue: Array<{
+    priority: number;
+    run: () => Promise<void>;
+    reject: (err: Error) => void;
+  }> = [];
   private rustQueueDraining = false;
   /** Keep credentials so reconnect works after the socket entry is torn down. */
   private storedCredentials = new Map<string, ServerCredentials>();
   private subscribedEntitiesByServer = new Map<string, Set<number>>();
   private reconnectAttemptsByServer = new Map<string, number>();
+  /** Keep ownership of a scheduled retry until its handshake finishes. */
   private reconnectTimersByServer = new Map<string, ReturnType<typeof setTimeout>>();
+  private connectingByServer = new Map<string, AbortController>();
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(private options: RustPlusManagerOptions = {}) {
@@ -328,7 +344,11 @@ export class RustPlusManager {
     if (this.watchdogTimer) return;
     this.watchdogTimer = setInterval(() => {
       for (const serverId of this.storedCredentials.keys()) {
-        if (this.connections.has(serverId) || this.reconnectTimersByServer.has(serverId)) {
+        if (
+          this.connections.has(serverId) ||
+          this.connectingByServer.has(serverId) ||
+          this.reconnectTimersByServer.has(serverId)
+        ) {
           continue;
         }
         console.warn(`[RustPlus] Watchdog reconnecting to ${serverId}…`);
@@ -364,6 +384,7 @@ export class RustPlusManager {
     return new Promise<T>((resolve, reject) => {
       this.rustQueue.push({
         priority,
+        reject,
         run: async () => {
           try {
             resolve(await fn());
@@ -385,16 +406,29 @@ export class RustPlusManager {
   private async drainRustQueue(): Promise<void> {
     if (this.rustQueueDraining) return;
     this.rustQueueDraining = true;
-    while (this.rustQueue.length > 0) {
-      const task = this.rustQueue.shift()!;
-      await task.run();
+    try {
+      while (this.rustQueue.length > 0) {
+        const task = this.rustQueue.shift()!;
+        await task.run();
+      }
+    } finally {
+      this.rustQueueDraining = false;
     }
-    this.rustQueueDraining = false;
   }
 
   private clearRustQueue(): void {
-    this.rustQueue = [];
-    this.rustQueueDraining = false;
+    const pending = this.rustQueue.splice(0);
+    const err = new Error("Rust+ connection closed");
+    for (const task of pending) {
+      task.reject(err);
+    }
+  }
+
+  private clearConnectionState(): void {
+    this.readCache.clear();
+    this.readInflight.clear();
+    this.entityInfoCache.clear();
+    this.clearRustQueue();
   }
 
   private async cachedReadWithStale<T>(
@@ -444,75 +478,102 @@ export class RustPlusManager {
   }
 
   async connectServer(credentials: ServerCredentials): Promise<void> {
+    await this.openConnection(credentials);
+  }
+
+  private async openConnection(
+    credentials: ServerCredentials,
+    reconnecting = false,
+  ): Promise<ActiveConnection> {
     // Validate before tearing down an existing connection; relay auth failures
     // must never fall back to ip:port or leave a retry loop behind.
     const client = createRustPlusClient(credentials);
     const relay = companionServerId(credentials) !== null;
+    const { id } = credentials;
 
-    if (this.connections.has(credentials.id)) {
-      await this.disconnectServer(credentials.id, { dropCredentials: false });
+    if (!reconnecting) {
+      if (this.connections.has(id)) {
+        this.removeServer(id, false);
+      } else {
+        this.cancelConnectionAttempt(id);
+      }
+      this.storedCredentials.set(id, credentials);
     }
 
-    this.storedCredentials.set(credentials.id, credentials);
-    if (!this.subscribedEntitiesByServer.has(credentials.id)) {
-      this.subscribedEntitiesByServer.set(credentials.id, new Set());
-    }
+    const attempt = new AbortController();
+    this.connectingByServer.set(id, attempt);
+    const subscribedEntities = this.subscribedEntitiesByServer.get(id) ?? new Set<number>();
+    this.subscribedEntitiesByServer.set(id, subscribedEntities);
 
-    try {
-      await this.waitForConnection(client, relay ? RELAY_HANDSHAKE_TIMEOUT_MS : undefined);
-    } catch (err) {
+    // Terminate can emit an error while a cancelled handshake is being torn down.
+    client.on("error", (err: Error) => {
+      if (this.connections.get(id)?.client === client) {
+        console.error(`[RustPlus] WebSocket error (${credentials.name}):`, err.message);
+      }
+    });
+
+    const closeFailedHandshake = () => {
       try {
         client.disconnect();
       } catch {
         // ignore cleanup errors
       }
+    };
+    try {
+      await this.waitForConnection(
+        client,
+        RELAY_HANDSHAKE_TIMEOUT_MS,
+        relay ? "Rust+ relay handshake timed out" : "Rust+ connection timed out",
+        attempt.signal,
+      );
+      attempt.signal.throwIfAborted();
+    } catch (err) {
+      // Protobuf loading can outlast cancellation. `connecting` fires just
+      // before socket creation, so close again after that callback if needed.
+      client.once("connecting", () => queueMicrotask(closeFailedHandshake));
+      closeFailedHandshake();
       throw err;
+    } finally {
+      if (this.connectingByServer.get(id) === attempt) {
+        this.connectingByServer.delete(id);
+      }
     }
 
     client.on("disconnected", () => {
-      this.readCache.clear();
-      this.readInflight.clear();
-      this.entityInfoCache.clear();
-      this.clearRustQueue();
+      if (this.connections.get(id)?.client !== client) return;
+      this.connections.delete(id);
+      this.clearConnectionState();
+      // A connectionLost listener may intentionally disconnect this server.
+      this.scheduleReconnect(id);
       this.eventBus.emit({
         type: "connectionLost",
-        serverId: credentials.id,
+        serverId: id,
         reason: "disconnected",
       });
-      this.scheduleReconnect(credentials.id);
-    });
-
-    client.on("error", (err: Error) => {
-      console.error(`[RustPlus] WebSocket error (${credentials.name}):`, err.message);
     });
 
     client.on("message", (message: { broadcast?: Record<string, unknown> }) => {
-      this.handleClientMessage(credentials.id, message);
+      if (this.connections.get(id)?.client === client) this.handleClientMessage(id, message);
     });
 
-    this.connections.set(credentials.id, {
-      credentials,
-      client,
-      subscribedEntities: this.subscribedEntitiesByServer.get(credentials.id)!,
-    });
-
-    this.reconnectAttemptsByServer.set(credentials.id, 0);
-    const pendingTimer = this.reconnectTimersByServer.get(credentials.id);
-    if (pendingTimer) {
-      clearTimeout(pendingTimer);
-      this.reconnectTimersByServer.delete(credentials.id);
-    }
+    const conn = { credentials, client, subscribedEntities };
+    this.connections.set(id, conn);
+    this.reconnectAttemptsByServer.set(id, 0);
+    this.clearReconnectTimer(id);
 
     if (!this.activeServerId) {
-      this.activeServerId = credentials.id;
+      this.activeServerId = id;
     }
 
-    this.eventBus.emit({ type: "connectionRestored", serverId: credentials.id });
+    this.eventBus.emit({ type: "connectionRestored", serverId: id });
+    return conn;
   }
 
   private waitForConnection(
     client: InstanceType<typeof RustPlus>,
     timeoutMs?: number,
+    timeoutMessage = "Rust+ connection timed out",
+    signal?: AbortSignal,
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -520,16 +581,17 @@ export class RustPlusManager {
       function settle(error?: Error): void {
         if (settled) return;
         settled = true;
-        if (timer) clearTimeout(timer);
+        if (timer !== undefined) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         client.removeListener("connected", onConnected);
+        // Managed connections already have a permanent error listener.
+        // For one-off clients, absorb late errors from terminate() on failure.
+        if (!error || signal) client.removeListener("error", onError);
         if (error) {
-          // Keep the error listener attached as an absorber: terminate() can
-          // emit asynchronously while the client is being torn down.
           reject(error);
-          return;
+        } else {
+          resolve();
         }
-        client.removeListener("error", onError);
-        resolve();
       }
       function onConnected(): void {
         settle();
@@ -537,13 +599,17 @@ export class RustPlusManager {
       function onError(err: Error): void {
         settle(err);
       }
+      function onAbort(): void {
+        settle(signal?.reason);
+      }
       if (timeoutMs != null) {
         timer = setTimeout(() => {
-          settle(new Error("Rust+ relay handshake timed out"));
+          settle(new Error(timeoutMessage));
         }, timeoutMs);
       }
       client.on("connected", onConnected);
       client.on("error", onError);
+      signal?.addEventListener("abort", onAbort, { once: true });
       try {
         client.connect();
       } catch (err) {
@@ -612,13 +678,10 @@ export class RustPlusManager {
 
   private scheduleReconnect(serverId: string): void {
     const credentials = this.storedCredentials.get(serverId);
-    if (!credentials) return;
-
-    const existingTimer = this.reconnectTimersByServer.get(serverId);
-    if (existingTimer) {
-      clearTimeout(existingTimer);
-      this.reconnectTimersByServer.delete(serverId);
+    if (!credentials || this.connections.has(serverId) || this.connectingByServer.has(serverId)) {
+      return;
     }
+    this.clearReconnectTimer(serverId);
 
     // A stale relay auth must not queue endless retries. Drop it and wait for
     // the backend to supply freshly written credentials.
@@ -638,9 +701,11 @@ export class RustPlusManager {
     this.reconnectAttemptsByServer.set(serverId, attempts + 1);
 
     const timer = setTimeout(() => {
-      this.reconnectTimersByServer.delete(serverId);
-      void this.reconnectServer(serverId).catch((err) => {
+      if (this.reconnectTimersByServer.get(serverId) !== timer) return;
+      void this.reconnectServer(credentials).catch((err) => {
+        if (this.reconnectTimersByServer.get(serverId) !== timer) return;
         if (err instanceof RustPlusConnectionError) {
+          this.clearReconnectTimer(serverId);
           this.storedCredentials.delete(serverId);
           this.reconnectAttemptsByServer.delete(serverId);
           console.warn(`[RustPlus] Reconnect paused for ${serverId}: credentials need refresh.`);
@@ -654,23 +719,15 @@ export class RustPlusManager {
     this.reconnectTimersByServer.set(serverId, timer);
   }
 
-  private async reconnectServer(serverId: string): Promise<void> {
-    const credentials = this.storedCredentials.get(serverId);
-    if (!credentials) return;
-
-    const oldConn = this.connections.get(serverId);
-    if (oldConn) {
-      oldConn.client.disconnect();
-      this.connections.delete(serverId);
-    }
-
-    await this.connectServer(credentials);
-    const newConn = this.connections.get(serverId);
-    if (!newConn) return;
+  private async reconnectServer(credentials: ServerCredentials): Promise<void> {
+    const serverId = credentials.id;
+    const newConn = await this.openConnection(credentials, true);
+    if (this.connections.get(serverId) !== newConn) return;
 
     const entityIds = [...newConn.subscribedEntities];
     newConn.subscribedEntities.clear();
     for (const entityId of entityIds) {
+      if (this.connections.get(serverId) !== newConn) return;
       try {
         await this.subscribeEntity(entityId);
       } catch (err) {
@@ -683,32 +740,56 @@ export class RustPlusManager {
     serverId: string,
     opts?: { dropCredentials?: boolean },
   ): Promise<void> {
-    const conn = this.connections.get(serverId);
+    this.removeServer(serverId, opts?.dropCredentials !== false);
+  }
+
+  private clearReconnectTimer(serverId: string): void {
     const timer = this.reconnectTimersByServer.get(serverId);
-    if (timer) {
-      clearTimeout(timer);
-      this.reconnectTimersByServer.delete(serverId);
-    }
+    if (timer !== undefined) clearTimeout(timer);
+    this.reconnectTimersByServer.delete(serverId);
+  }
+
+  private cancelConnectionAttempt(serverId: string): void {
+    this.clearReconnectTimer(serverId);
+    const attempt = this.connectingByServer.get(serverId);
+    this.connectingByServer.delete(serverId);
+    attempt?.abort(new Error("Rust+ connection closed"));
+  }
+
+  private removeServer(serverId: string, dropCredentials: boolean): void {
+    this.cancelConnectionAttempt(serverId);
     this.reconnectAttemptsByServer.delete(serverId);
-    if (opts?.dropCredentials !== false) {
+    if (dropCredentials) {
       this.storedCredentials.delete(serverId);
       this.subscribedEntitiesByServer.delete(serverId);
     }
-    if (!conn) return;
-    conn.client.disconnect();
+    const conn = this.connections.get(serverId);
     this.connections.delete(serverId);
     if (this.activeServerId === serverId) {
       this.activeServerId = this.connections.keys().next().value ?? null;
+    }
+    if (conn) {
+      this.clearConnectionState();
+      // Detach first: either a synchronous or a late close is intentional.
+      conn.client.disconnect();
     }
   }
 
   async disconnectAll(): Promise<void> {
     this.stopConnectionWatchdog();
     this.stopFcmListener();
-    for (const serverId of [...this.connections.keys()]) {
-      await this.disconnectServer(serverId);
+    const serverIds = new Set([
+      ...this.connections.keys(),
+      ...this.storedCredentials.keys(),
+      ...this.reconnectTimersByServer.keys(),
+      ...this.connectingByServer.keys(),
+      ...this.subscribedEntitiesByServer.keys(),
+    ]);
+    try {
+      await Promise.all([...serverIds].map((serverId) => this.disconnectServer(serverId)));
+    } finally {
+      this.jobScheduler.stopAll();
     }
-    this.jobScheduler.stopAll();
   }
 
   setActiveServer(serverId: string): void {
@@ -718,9 +799,13 @@ export class RustPlusManager {
     this.activeServerId = serverId;
   }
 
-  private getActiveConnection(): ActiveConnection {
+  private getActiveConnection(target?: RustRequestTarget): ActiveConnection {
+    target?.signal?.throwIfAborted();
     if (!this.activeServerId) {
       throw new Error("No active Rust+ server connection");
+    }
+    if (target?.serverId !== undefined && this.activeServerId !== target.serverId) {
+      throw new Error(`Rust+ server ${target.serverId} is not the active connection`);
     }
     const conn = this.connections.get(this.activeServerId);
     if (!conn) {
@@ -729,26 +814,28 @@ export class RustPlusManager {
     return conn;
   }
 
-  async subscribeEntity(entityId: number): Promise<void> {
-    const conn = this.getActiveConnection();
+  async subscribeEntity(entityId: number, target?: RustRequestTarget): Promise<void> {
+    const conn = this.getActiveConnection(target);
     if (conn.subscribedEntities.has(entityId)) return;
 
     await this.enqueueEntityRustRequest(() => {
-      const activeConn = this.getActiveConnection();
+      // Re-bind at the real send: the active server may have changed while queued.
+      const activeConn = this.getActiveConnection(target);
       if (activeConn.subscribedEntities.has(entityId)) return Promise.resolve();
-      return withRustRetry("subscribeEntity", () =>
-        withRustTimeout(
+      return withRustRetry("subscribeEntity", () => {
+        const attemptConn = this.getActiveConnection(target);
+        return withRustTimeout(
           "subscribeEntity",
-          (cb) => activeConn.client.getEntityInfo(entityId, cb),
+          (cb) => attemptConn.client.getEntityInfo(entityId, cb),
           (m) => {
             const entityInfo = m.response?.entityInfo;
             if (entityInfo != null) {
               this.entityInfoCache.set(entityId, { at: Date.now(), value: entityInfo });
             }
-            activeConn.subscribedEntities.add(entityId);
+            attemptConn.subscribedEntities.add(entityId);
           },
-        ),
-      );
+        );
+      });
     });
   }
 
@@ -785,18 +872,25 @@ export class RustPlusManager {
     return null;
   }
 
-  async toggleSwitch(entityId: number, value: boolean): Promise<void> {
-    await this.subscribeEntity(entityId);
+  async toggleSwitch(
+    entityId: number,
+    value: boolean,
+    target?: RustRequestTarget,
+  ): Promise<void> {
+    await this.subscribeEntity(entityId, target);
 
     await this.enqueueEntityRustRequest(() => {
-      const conn = this.getActiveConnection();
-      return withRustRetry("setEntityValue", () =>
-        withRustTimeout(
+      this.getActiveConnection(target);
+      return withRustRetry("setEntityValue", () => {
+        // Each attempt re-checks the target so a retry cannot hit another server
+        // or a job cancelled while waiting.
+        const conn = this.getActiveConnection(target);
+        return withRustTimeout(
           "setEntityValue",
           (cb) => conn.client.setEntityValue(entityId, value, cb),
           () => undefined,
-        ),
-      );
+        );
+      });
     });
     this.entityInfoCache.delete(entityId);
   }
@@ -934,7 +1028,11 @@ export class RustPlusManager {
     const relay = companionServerId(credentials) !== null;
 
     try {
-      await this.waitForConnection(client, relay ? RELAY_HANDSHAKE_TIMEOUT_MS : undefined);
+      await this.waitForConnection(
+        client,
+        RELAY_HANDSHAKE_TIMEOUT_MS,
+        relay ? "Rust+ relay handshake timed out" : "Rust+ connection timed out",
+      );
       await this.promoteOnClient(client, targetSteamId);
     } finally {
       try {

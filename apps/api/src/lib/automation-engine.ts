@@ -187,60 +187,64 @@ async function runActions(
   actions: AutomationAction[],
 ): Promise<void> {
   for (const action of actions) {
-    switch (action.type) {
-      case "set_switch":
-      case "toggle_switch": {
-        if (!action.entityId) break;
-        const [entity] = await db
-          .select()
-          .from(rustEntities)
-          .where(eq(rustEntities.id, action.entityId))
-          .limit(1);
-        if (!entity || entity.entityType !== "smart_switch") break;
-        let value = action.switchValue ?? true;
-        if (action.type === "toggle_switch") {
-          const current = await getSwitchState(rustPlus, entity.entityId);
-          value = current === null ? true : !current;
-        }
-        await rustPlus.toggleSwitch(entity.entityId, value);
-        break;
-      }
-      case "toggle_switch_group": {
-        if (!action.groupId) break;
-        const members = await db
-          .select({ entity: rustEntities })
-          .from(switchGroupMembers)
-          .innerJoin(rustEntities, eq(switchGroupMembers.entityId, rustEntities.id))
-          .where(eq(switchGroupMembers.groupId, action.groupId));
-        for (const { entity } of members) {
-          try {
+    try {
+      switch (action.type) {
+        case "set_switch":
+        case "toggle_switch": {
+          if (!action.entityId) break;
+          const [entity] = await db
+            .select()
+            .from(rustEntities)
+            .where(eq(rustEntities.id, action.entityId))
+            .limit(1);
+          if (!entity || entity.entityType !== "smart_switch") break;
+          let value = action.switchValue ?? true;
+          if (action.type === "toggle_switch") {
             const current = await getSwitchState(rustPlus, entity.entityId);
-            const value = action.switchValue ?? (current === null ? true : !current);
-            await rustPlus.toggleSwitch(entity.entityId, value);
-          } catch {
-            // continue
+            value = current === null ? true : !current;
           }
+          await rustPlus.toggleSwitch(entity.entityId, value);
+          break;
         }
-        break;
+        case "toggle_switch_group": {
+          if (!action.groupId) break;
+          const members = await db
+            .select({ entity: rustEntities })
+            .from(switchGroupMembers)
+            .innerJoin(rustEntities, eq(switchGroupMembers.entityId, rustEntities.id))
+            .where(eq(switchGroupMembers.groupId, action.groupId));
+          for (const { entity } of members) {
+            try {
+              const current = await getSwitchState(rustPlus, entity.entityId);
+              const value = action.switchValue ?? (current === null ? true : !current);
+              await rustPlus.toggleSwitch(entity.entityId, value);
+            } catch (err) {
+              console.error("[Automation] Switch group member failed:", entity.entityId, err);
+            }
+          }
+          break;
+        }
+        case "send_team_chat": {
+          if (!action.message?.trim()) break;
+          await sendTeamChatIfUnmuted(db, rustPlus, serverId, action.message.trim());
+          break;
+        }
+        case "send_discord": {
+          if (!action.message?.trim()) break;
+          const channel = await resolveDefaultGuildChannelId(db, "default");
+          if (!channel) break;
+          await notifications.discord({
+            channelId: channel,
+            content: buildDiscordPingContent(action.message.trim(), {
+              pingEveryone: action.pingEveryone,
+              pingRoleIds: action.pingRoleIds,
+            }),
+          });
+          break;
+        }
       }
-      case "send_team_chat": {
-        if (!action.message?.trim()) break;
-        await sendTeamChatIfUnmuted(db, rustPlus, serverId, action.message.trim());
-        break;
-      }
-      case "send_discord": {
-        if (!action.message?.trim()) break;
-        const channel = await resolveDefaultGuildChannelId(db, "default");
-        if (!channel) break;
-        await notifications.discord({
-          channelId: channel,
-          content: buildDiscordPingContent(action.message.trim(), {
-            pingEveryone: action.pingEveryone,
-            pingRoleIds: action.pingRoleIds,
-          }),
-        });
-        break;
-      }
+    } catch (err) {
+      console.error("[Automation] Action failed:", action?.type, err);
     }
   }
 }
@@ -253,7 +257,14 @@ export async function listAutomationRules(
     .select()
     .from(automationRules)
     .where(eq(automationRules.serverId, serverId));
-  return rows.map(parseRule);
+  return rows.flatMap((row) => {
+    try {
+      return [parseRule(row)];
+    } catch (err) {
+      console.error("[Automation] Failed to parse rule:", row.id, err);
+      return [];
+    }
+  });
 }
 
 export async function dispatchAutomationEvent(
@@ -265,23 +276,27 @@ export async function dispatchAutomationEvent(
   context: { entityId?: string; upkeepHours?: number },
 ): Promise<void> {
   const rules = await listAutomationRules(db, serverId);
-  const matching = rules.filter((r) => r.enabled && r.trigger.type === eventType);
+  const matching = rules.filter((r) => r.enabled && r.trigger?.type === eventType);
   const switchStateCache = new Map<number, boolean | null>();
 
   for (const rule of matching) {
-    if (eventType === "smart_alarm" && rule.trigger.entityId && rule.trigger.entityId !== context.entityId) {
-      continue;
-    }
-    if (eventType === "storage_changed" && rule.trigger.entityId && rule.trigger.entityId !== context.entityId) {
-      continue;
-    }
-    if (eventType === "tc_upkeep_low") {
-      const threshold = rule.trigger.upkeepHours ?? 24;
-      if (context.upkeepHours != null && context.upkeepHours > threshold) continue;
-    }
+    try {
+      if (eventType === "smart_alarm" && rule.trigger.entityId && rule.trigger.entityId !== context.entityId) {
+        continue;
+      }
+      if (eventType === "storage_changed" && rule.trigger.entityId && rule.trigger.entityId !== context.entityId) {
+        continue;
+      }
+      if (eventType === "tc_upkeep_low") {
+        const threshold = rule.trigger.upkeepHours ?? 24;
+        if (context.upkeepHours != null && context.upkeepHours > threshold) continue;
+      }
 
-    if (!(await conditionsMet(db, rustPlus, serverId, rule.conditions, undefined, switchStateCache))) continue;
-    await runActions(db, rustPlus, notifications, serverId, rule.actions);
+      if (!(await conditionsMet(db, rustPlus, serverId, rule.conditions, undefined, switchStateCache))) continue;
+      await runActions(db, rustPlus, notifications, serverId, rule.actions);
+    } catch (err) {
+      console.error("[Automation] Rule failed:", rule.id, err);
+    }
   }
 }
 
@@ -300,33 +315,37 @@ export async function evaluateTeamPresenceAutomationRules(
   if (!ctx) return;
 
   const rules = await listAutomationRules(db, serverId).then((rows) =>
-    rows.filter((r) => r.enabled && r.trigger.type === "team_presence_change"),
+    rows.filter((r) => r.enabled && r.trigger?.type === "team_presence_change"),
   );
   const switchStateCache = new Map<number, boolean | null>();
 
   for (const rule of rules) {
-    const point = await resolveAutomationPoint(db, serverId, ctx.serverBase, rule.trigger);
-    if (!point) continue;
+    try {
+      const point = await resolveAutomationPoint(db, serverId, ctx.serverBase, rule.trigger);
+      if (!point) continue;
 
-    const filter = rule.trigger.memberFilter ?? "active";
-    const check: TeamProximityCheck = rule.trigger.proximityCheck ?? "none_near";
-    const presenceMet = evaluateTeamProximityCheck(
-      ctx.teamMembers,
-      filter,
-      check,
-      point.x,
-      point.y,
-      ctx.worldSize,
-      point.radiusMeters,
-    );
+      const filter = rule.trigger.memberFilter ?? "active";
+      const check: TeamProximityCheck = rule.trigger.proximityCheck ?? "none_near";
+      const presenceMet = evaluateTeamProximityCheck(
+        ctx.teamMembers,
+        filter,
+        check,
+        point.x,
+        point.y,
+        ctx.worldSize,
+        point.radiusMeters,
+      );
 
-    const allMet =
-      presenceMet && (await conditionsMet(db, rustPlus, serverId, rule.conditions, ctx, switchStateCache));
-    const was = lastPresenceState.get(rule.id) ?? false;
-    if (allMet && !was) {
-      await runActions(db, rustPlus, notifications, serverId, rule.actions);
+      const allMet =
+        presenceMet && (await conditionsMet(db, rustPlus, serverId, rule.conditions, ctx, switchStateCache));
+      const was = lastPresenceState.get(rule.id) ?? false;
+      if (allMet && !was) {
+        await runActions(db, rustPlus, notifications, serverId, rule.actions);
+      }
+      lastPresenceState.set(rule.id, allMet);
+    } catch (err) {
+      console.error("[Automation] Rule failed:", rule.id, err);
     }
-    lastPresenceState.set(rule.id, allMet);
   }
 }
 
@@ -337,20 +356,24 @@ export async function evaluateIntervalAutomationRules(
   serverId: string,
 ): Promise<void> {
   const rules = await listAutomationRules(db, serverId).then((rows) =>
-    rows.filter((r) => r.enabled && r.trigger.type === "interval"),
+    rows.filter((r) => r.enabled && r.trigger?.type === "interval"),
   );
 
   const now = Date.now();
   const switchStateCache = new Map<number, boolean | null>();
   for (const rule of rules) {
-    const minutes = rule.trigger.intervalMinutes ?? 60;
-    const key = rule.id;
-    const last = lastIntervalRun.get(key) ?? 0;
-    if (now - last < minutes * 60_000) continue;
-    lastIntervalRun.set(key, now);
+    try {
+      const minutes = rule.trigger.intervalMinutes ?? 60;
+      const key = rule.id;
+      const last = lastIntervalRun.get(key) ?? 0;
+      if (now - last < minutes * 60_000) continue;
+      lastIntervalRun.set(key, now);
 
-    if (!(await conditionsMet(db, rustPlus, serverId, rule.conditions, undefined, switchStateCache))) continue;
-    await runActions(db, rustPlus, notifications, serverId, rule.actions);
+      if (!(await conditionsMet(db, rustPlus, serverId, rule.conditions, undefined, switchStateCache))) continue;
+      await runActions(db, rustPlus, notifications, serverId, rule.actions);
+    } catch (err) {
+      console.error("[Automation] Rule failed:", rule.id, err);
+    }
   }
 }
 
@@ -363,16 +386,20 @@ export async function evaluateTimeOfDayAutomationRules(
 ): Promise<void> {
   const phase = isDay ? "day" : "night";
   const rules = await listAutomationRules(db, serverId).then((rows) =>
-    rows.filter((r) => r.enabled && r.trigger.type === "time_of_day" && r.trigger.phase === phase),
+    rows.filter((r) => r.enabled && r.trigger?.type === "time_of_day" && r.trigger.phase === phase),
   );
 
   const switchStateCache = new Map<number, boolean | null>();
   for (const rule of rules) {
-    if (lastTimeOfDayPhase.get(rule.id) === phase) continue;
-    lastTimeOfDayPhase.set(rule.id, phase);
+    try {
+      if (lastTimeOfDayPhase.get(rule.id) === phase) continue;
+      lastTimeOfDayPhase.set(rule.id, phase);
 
-    if (!(await conditionsMet(db, rustPlus, serverId, rule.conditions, undefined, switchStateCache))) continue;
-    await runActions(db, rustPlus, notifications, serverId, rule.actions);
+      if (!(await conditionsMet(db, rustPlus, serverId, rule.conditions, undefined, switchStateCache))) continue;
+      await runActions(db, rustPlus, notifications, serverId, rule.actions);
+    } catch (err) {
+      console.error("[Automation] Rule failed:", rule.id, err);
+    }
   }
 }
 
@@ -383,25 +410,29 @@ export async function evaluateScheduleWindowAutomationRules(
   serverId: string,
 ): Promise<void> {
   const rules = await listAutomationRules(db, serverId).then((rows) =>
-    rows.filter((r) => r.enabled && r.trigger.type === "schedule_window"),
+    rows.filter((r) => r.enabled && r.trigger?.type === "schedule_window"),
   );
 
   const switchStateCache = new Map<number, boolean | null>();
   for (const rule of rules) {
-    const inWindow = isLocalTimeInScheduleWindow(rule.trigger);
-    const was = lastScheduleWindowActive.get(rule.id) ?? false;
-    const edge = rule.trigger.scheduleEdge ?? "enter";
+    try {
+      const inWindow = isLocalTimeInScheduleWindow(rule.trigger);
+      const was = lastScheduleWindowActive.get(rule.id) ?? false;
+      const edge = rule.trigger.scheduleEdge ?? "enter";
 
-    const shouldRun =
-      (edge === "enter" || edge === "both") && inWindow && !was
-        ? true
-        : (edge === "exit" || edge === "both") && !inWindow && was;
+      const shouldRun =
+        (edge === "enter" || edge === "both") && inWindow && !was
+          ? true
+          : (edge === "exit" || edge === "both") && !inWindow && was;
 
-    lastScheduleWindowActive.set(rule.id, inWindow);
-    if (!shouldRun) continue;
+      lastScheduleWindowActive.set(rule.id, inWindow);
+      if (!shouldRun) continue;
 
-    if (!(await conditionsMet(db, rustPlus, serverId, rule.conditions, undefined, switchStateCache))) continue;
-    await runActions(db, rustPlus, notifications, serverId, rule.actions);
+      if (!(await conditionsMet(db, rustPlus, serverId, rule.conditions, undefined, switchStateCache))) continue;
+      await runActions(db, rustPlus, notifications, serverId, rule.actions);
+    } catch (err) {
+      console.error("[Automation] Rule failed:", rule.id, err);
+    }
   }
 }
 

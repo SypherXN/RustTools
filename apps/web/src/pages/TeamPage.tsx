@@ -14,7 +14,7 @@ import {
   teamMemberStatus,
 } from "@rusttools/shared";
 import { apiFetch } from "../lib/api";
-import { peekApiCache } from "../lib/api-cache";
+import { invalidateApiCache, peekApiCache } from "../lib/api-cache";
 import { LastUpdatedLine } from "../components/LastUpdatedLine";
 import { RustText } from "../components/RustText";
 import { formatTeamGridLocation } from "../lib/team-location";
@@ -194,6 +194,7 @@ export function TeamPage() {
         method: "POST",
         body: JSON.stringify({ steamId: member.steamId }),
       });
+      invalidateApiCache("/servers/active/team");
       applyTeamPayload(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to promote team leader");
@@ -217,6 +218,7 @@ export function TeamPage() {
           body: JSON.stringify({ message: text }),
         },
       );
+      invalidateApiCache("/servers/active/team/chat");
       setChatMessage("");
       if (result.message) {
         setMessages((prev) => appendTeamChatMessage(prev, result.message!));

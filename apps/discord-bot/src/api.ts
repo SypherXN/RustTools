@@ -21,6 +21,9 @@ async function parseApiError(res: Response): Promise<ApiError> {
 
 type InternalFetchInit = RequestInit & { json?: Record<string, unknown> };
 
+/** Bot → API calls must never hang a Discord interaction (or shutdown) forever. */
+const API_TIMEOUT_MS = 25_000;
+
 export async function internalFetch<T>(
   path: string,
   discordUserId: string,
@@ -39,6 +42,7 @@ export async function internalFetch<T>(
         ...(rest.headers as Record<string, string>),
       },
       body: JSON.stringify({ discordUserId, ...json }),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
     });
 
     if (!res.ok) {
@@ -58,6 +62,7 @@ export async function internalFetch<T>(
       Authorization: `Bearer ${env.internalApiKey}`,
       ...(rest.headers as Record<string, string>),
     },
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
   });
 
   if (!res.ok) {

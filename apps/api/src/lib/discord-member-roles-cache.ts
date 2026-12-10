@@ -8,6 +8,11 @@ interface MemberRoleCacheEntry {
   expiresAt: number;
 }
 
+type FetchOutcome =
+  | { kind: "ok"; roles: string[] }
+  | { kind: "not_found" }
+  | { kind: "transient" };
+
 const memberRoleCache = new Map<string, MemberRoleCacheEntry>();
 const memberRoleInflight = new Map<string, Promise<string[]>>();
 
@@ -15,29 +20,40 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function fetchMemberRolesFromDiscord(discordUserId: string): Promise<string[] | null> {
+async function fetchMemberRolesFromDiscord(discordUserId: string): Promise<FetchOutcome> {
   const guildId = env.discord.guildId;
   const token = env.discord.botToken;
-  if (!guildId || !token) return null;
+  if (!guildId || !token) return { kind: "transient" };
 
   const url = `https://discord.com/api/guilds/${guildId}/members/${discordUserId}`;
   const headers = { Authorization: `Bot ${token}` };
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    const res = await fetch(url, { headers });
-    if (res.ok) {
-      const member = (await res.json()) as { roles?: string[] };
-      return member.roles ?? [];
+    try {
+      const res = await fetch(url, { headers });
+      if (res.ok) {
+        const member = (await res.json()) as { roles?: string[] };
+        return { kind: "ok", roles: member.roles ?? [] };
+      }
+      // The user is definitively not a member of the guild any more — evict cached
+      // roles rather than continuing to trust a stale positive entry.
+      if (res.status === 404) {
+        return { kind: "not_found" };
+      }
+      if (res.status === 429 && attempt === 0) {
+        const retryAfterSec = Number(res.headers.get("Retry-After") ?? "1");
+        await sleep(Math.min(Math.max(retryAfterSec, 0.25), 5) * 1000);
+        continue;
+      }
+      return { kind: "transient" };
+    } catch {
+      // Network error or malformed body (thrown fetch/parse) — treat as transient
+      // so callers can fall back to last known roles instead of failing the request.
+      return { kind: "transient" };
     }
-    if (res.status === 429 && attempt === 0) {
-      const retryAfterSec = Number(res.headers.get("Retry-After") ?? "1");
-      await sleep(Math.min(Math.max(retryAfterSec, 0.25), 5) * 1000);
-      continue;
-    }
-    return null;
   }
 
-  return null;
+  return { kind: "transient" };
 }
 
 export async function getDiscordMemberRoles(discordUserId: string): Promise<string[]> {
@@ -54,17 +70,22 @@ export async function getDiscordMemberRoles(discordUserId: string): Promise<stri
   let inflight = memberRoleInflight.get(discordUserId);
   if (!inflight) {
     inflight = (async () => {
-      const roles = await fetchMemberRolesFromDiscord(discordUserId);
-      if (roles != null) {
+      const outcome = await fetchMemberRolesFromDiscord(discordUserId);
+      if (outcome.kind === "ok") {
         memberRoleCache.set(discordUserId, {
-          roles,
+          roles: outcome.roles,
           expiresAt: Date.now() + MEMBER_ROLE_CACHE_TTL_MS,
         });
-        return roles;
+        return outcome.roles;
       }
-      // Discord hiccup — keep last known roles instead of denying access.
-      if (cached) return cached.roles;
-      return [];
+      if (outcome.kind === "not_found") {
+        // Definitive: drop any cached positive roles and deny until they rejoin.
+        memberRoleCache.delete(discordUserId);
+        return [];
+      }
+      // Transient — re-read the cache now (not a pre-fetch snapshot) so a
+      // concurrent invalidation during the fetch is honored.
+      return memberRoleCache.get(discordUserId)?.roles ?? [];
     })().finally(() => {
       memberRoleInflight.delete(discordUserId);
     });

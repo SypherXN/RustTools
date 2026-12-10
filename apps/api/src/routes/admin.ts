@@ -30,10 +30,12 @@ import {
 } from "../lib/rust-link-pending.js";
 import { deleteUserAccount, listAdminUsers } from "../lib/user-admin.js";
 import { revokeBlockedUserAccess } from "../lib/user-access.js";
+import { revokeWsTokens } from "../lib/ws-tokens.js";
+import type { WsHub } from "../services/ws-hub.js";
 
 export async function registerAdminRoutes(
   app: FastifyInstance,
-  deps: { db: Database; rustPlus: RustPlusManager },
+  deps: { db: Database; rustPlus: RustPlusManager; wsHub: WsHub },
 ): Promise<void> {
   app.get("/admin/fcm-status", async (request, reply) => {
     const user = await requireCapability(deps.db, request, reply, "admin");
@@ -347,6 +349,10 @@ export async function registerAdminRoutes(
       return reply.status(404).send({ error: "User not found" });
     }
 
+    // Row (and cascaded sessions) are deleted; drop any live WS access too.
+    revokeWsTokens(userId);
+    deps.wsHub.revokeUser(userId);
+
     await logAudit(deps.db, {
       userId: user.id,
       action: "user_remove",
@@ -396,6 +402,7 @@ export async function registerAdminRoutes(
       await revokeBlockedUserAccess(deps.db, {
         discordId: entry.discordId,
         steamId: entry.steamId,
+        wsHub: deps.wsHub,
       });
 
       await logAudit(deps.db, {

@@ -3,6 +3,7 @@ import { formatMonumentRecyclers, formatProximityRadiusMeters, formatWorldCoords
 import type { MapDrawingPoint, MapDrawingStroke, MapPin, MapOverlaysResponse } from "@rusttools/shared";
 import { MAP_DRAWING_COLORS } from "@rusttools/shared";
 import { apiFetch, apiUpload } from "../lib/api";
+import { invalidateApiCache } from "../lib/api-cache";
 import { useAuthenticatedImageSrc } from "../hooks/useAuthenticatedImageSrc";
 import type { MapSelection } from "../lib/map-clusters";
 import type { MapMonument, MapTeamMember } from "./MapOverlay";
@@ -195,12 +196,13 @@ function PinDetails({
               void apiUpload<{ ok: boolean; screenshotUrl: string }>(
                 `/servers/active/map/pins/${pin.id}/screenshot`,
                 form,
-              ).then(() =>
-                apiFetch<MapOverlaysResponse>(`/servers/active/map/overlays`).then((o) => {
+              ).then(() => {
+                invalidateApiCache("/servers/active/map/overlays");
+                return apiFetch<MapOverlaysResponse>(`/servers/active/map/overlays`).then((o) => {
                   const updated = o.pins.find((p) => p.id === pin.id);
                   if (updated) onUpdated?.(updated);
-                }),
-              );
+                });
+              });
               e.target.value = "";
             }}
           />
@@ -434,6 +436,7 @@ function DrawingDetails({
       method: "PATCH",
       body: JSON.stringify({ label: label.trim(), color }),
     });
+    invalidateApiCache("/servers/active/map/overlays");
     onUpdated?.(updated);
   };
 

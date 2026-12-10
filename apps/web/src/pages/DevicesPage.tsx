@@ -8,7 +8,7 @@ import {
   type SwitchGroupRecord,
 } from "@rusttools/shared";
 import { apiFetch } from "../lib/api";
-import { peekApiCache } from "../lib/api-cache";
+import { invalidateApiCache, peekApiCache } from "../lib/api-cache";
 import { LastUpdatedLine } from "../components/LastUpdatedLine";
 import { DiscordRolePicker } from "../components/DiscordRolePicker";
 
@@ -176,6 +176,7 @@ export function DevicesPage() {
         method: "POST",
         body: JSON.stringify({ action }),
       });
+      invalidateApiCache("/devices/switch-states");
       setDevices((prev) =>
         prev.map((d) => (d.id === device.id ? { ...d, switchValue: result.value } : d)),
       );
@@ -191,6 +192,7 @@ export function DevicesPage() {
         method: "POST",
         body: JSON.stringify({ name: groupName, value }),
       });
+      invalidateApiCache("/devices/switch-states");
       await load({ silent: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Group toggle failed");
@@ -206,6 +208,7 @@ export function DevicesPage() {
         method: "POST",
         body: JSON.stringify({ action }),
       });
+      invalidateApiCache("/devices/switch-states");
       await load({ silent: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Switch group toggle failed");
@@ -217,6 +220,7 @@ export function DevicesPage() {
       method: "PATCH",
       body: JSON.stringify({ displayName: renameValue }),
     });
+    invalidateApiCache("/devices");
     setRenaming(null);
     await load();
   };

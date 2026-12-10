@@ -3,7 +3,9 @@ import {
   Events,
   GatewayIntentBits,
   type ChatInputCommandInteraction,
+  type RepliableInteraction,
 } from "discord.js";
+import { writeFileSync } from "node:fs";
 import { internalFetch, mapAttachment, ApiError } from "./api.js";
 import { env } from "./config.js";
 import { BANG_MESSAGE_BY_SLASH, BANG_SLASH_COMMAND_NAMES } from "./commands.js";
@@ -41,11 +43,12 @@ async function handleHelp(interaction: ChatInputCommandInteraction) {
 }
 
 async function handleStatus(interaction: ChatInputCommandInteraction) {
+  await interaction.deferReply();
   const health = await internalFetch<{
     rustplus: { connected: boolean; fcmListening: boolean };
   }>("/internal/health", interaction.user.id);
 
-  await interaction.reply({
+  await interaction.editReply({
     embeds: [
       {
         title: "RustTools Status",
@@ -60,6 +63,7 @@ async function handleStatus(interaction: ChatInputCommandInteraction) {
 }
 
 async function handleDevices(interaction: ChatInputCommandInteraction) {
+  await interaction.deferReply({ ephemeral: true });
   const data = await internalFetch<{
     devices: Array<{
       name: string;
@@ -81,6 +85,7 @@ async function handleSwitch(interaction: ChatInputCommandInteraction) {
     | "toggle"
     | "status";
 
+  await interaction.deferReply();
   const result = await internalFetch<{
     ok: boolean;
     device: string;
@@ -120,11 +125,12 @@ async function handleDeviceAutocomplete(
 
     await interaction.respond(matches);
   } catch {
-    await interaction.respond([]);
+    await interaction.respond([]).catch(() => {});
   }
 }
 
 async function handleAlarm(interaction: ChatInputCommandInteraction) {
+  await interaction.deferReply({ ephemeral: true });
   const data = await internalFetch<{
     devices: Array<{ name: string; entityId: number; entityType: string }>;
   }>("/internal/devices", interaction.user.id);
@@ -135,6 +141,7 @@ async function handleAlarm(interaction: ChatInputCommandInteraction) {
 
 async function handleStorage(interaction: ChatInputCommandInteraction) {
   const target = interaction.options.getString("target", true);
+  await interaction.deferReply({ ephemeral: true });
   const data = await internalFetch<{ device: { name: string }; info: unknown }>(
     `/internal/storage/${encodeURIComponent(target)}`,
     interaction.user.id,
@@ -144,6 +151,7 @@ async function handleStorage(interaction: ChatInputCommandInteraction) {
 }
 
 async function handleTeam(interaction: ChatInputCommandInteraction) {
+  await interaction.deferReply();
   const data = await internalFetch<{ team: import("@rusttools/shared").ParsedTeamInfo; worldSize?: number }>(
     "/internal/team",
     interaction.user.id,
@@ -152,11 +160,13 @@ async function handleTeam(interaction: ChatInputCommandInteraction) {
 }
 
 async function handleTime(interaction: ChatInputCommandInteraction) {
+  await interaction.deferReply({ ephemeral: true });
   const data = await internalFetch<{ time: unknown }>("/internal/time", interaction.user.id);
   await replyEmbed(interaction, timeEmbed(data.time), { ephemeral: true });
 }
 
 async function handleDeepSea(interaction: ChatInputCommandInteraction) {
+  await interaction.deferReply({ ephemeral: true });
   const data = await internalFetch<{ status: import("@rusttools/shared").DeepSeaStatus }>(
     "/internal/deepsea",
     interaction.user.id,
@@ -174,6 +184,7 @@ async function handleDeepSea(interaction: ChatInputCommandInteraction) {
 async function handleChat(interaction: ChatInputCommandInteraction) {
   const message = interaction.options.getString("message", true);
   const discordUsername = interaction.user.globalName ?? interaction.user.username;
+  await interaction.deferReply({ ephemeral: true });
   await internalFetch("/internal/chat", interaction.user.id, { json: { message, discordUsername } });
   await replyEmbed(interaction, chatSentEmbed(), { ephemeral: true });
 }
@@ -193,12 +204,13 @@ async function handleMap(interaction: ChatInputCommandInteraction) {
 }
 
 async function handlePair(interaction: ChatInputCommandInteraction) {
+  await interaction.deferReply({ ephemeral: true });
   const health = await internalFetch<{ rustplus: { connected: boolean; fcmListening: boolean } }>(
     "/internal/health",
     interaction.user.id,
   );
 
-  await interaction.reply({
+  await interaction.editReply({
     embeds: [
       {
         title: "Pairing Status",
@@ -209,7 +221,6 @@ async function handlePair(interaction: ChatInputCommandInteraction) {
         description: "Pair in-game via Rust+ menu while FCM is active on the server.",
       },
     ],
-    ephemeral: true,
   });
 }
 
@@ -239,12 +250,13 @@ async function handleChannel(interaction: ChatInputCommandInteraction) {
   const sub = interaction.options.getSubcommand();
 
   if (sub === "show") {
+    await interaction.deferReply({ ephemeral: true });
     const data = await internalFetch<{ bindings: DiscordChannelBinding[] }>(
       `/internal/channels?guildId=${encodeURIComponent(interaction.guildId)}`,
       interaction.user.id,
     );
 
-    await interaction.reply({
+    await interaction.editReply({
       embeds: [
         {
           title: "Notification channels",
@@ -255,7 +267,6 @@ async function handleChannel(interaction: ChatInputCommandInteraction) {
           color: 0x5865f2,
         },
       ],
-      ephemeral: true,
     });
     return;
   }
@@ -270,6 +281,7 @@ async function handleChannel(interaction: ChatInputCommandInteraction) {
     }
 
     const purpose = interaction.options.getString("purpose", true);
+    await interaction.deferReply({ ephemeral: true });
     const result = await internalFetch<{ ok: boolean; bindings: DiscordChannelBinding[] }>(
       "/internal/channels/bind",
       interaction.user.id,
@@ -295,6 +307,7 @@ async function handleChannel(interaction: ChatInputCommandInteraction) {
 
   if (sub === "clear") {
     const purpose = interaction.options.getString("purpose", true);
+    await interaction.deferReply({ ephemeral: true });
     const result = await internalFetch<{ ok: boolean; cleared: boolean; bindings: DiscordChannelBinding[] }>(
       "/internal/channels/clear",
       interaction.user.id,
@@ -335,6 +348,7 @@ async function handleBlacklist(interaction: ChatInputCommandInteraction) {
   const sub = interaction.options.getSubcommand();
 
   if (sub === "list") {
+    await interaction.deferReply({ ephemeral: true });
     const data = await internalFetch<{ entries: Array<{ discordId: string | null; steamId: string | null; reason: string }> }>(
       `/internal/blacklist?guildId=${encodeURIComponent(interaction.guildId)}`,
       interaction.user.id,
@@ -357,6 +371,7 @@ async function handleBlacklist(interaction: ChatInputCommandInteraction) {
       return;
     }
 
+    await interaction.deferReply({ ephemeral: true });
     await internalFetch("/internal/blacklist/add", interaction.user.id, {
       json: {
         guildId: interaction.guildId,
@@ -392,6 +407,7 @@ async function handleBlacklist(interaction: ChatInputCommandInteraction) {
       return;
     }
 
+    await interaction.deferReply({ ephemeral: true });
     const result = await internalFetch<{ removed: boolean }>(
       "/internal/blacklist/remove",
       interaction.user.id,
@@ -419,6 +435,37 @@ async function handleBlacklist(interaction: ChatInputCommandInteraction) {
   }
 }
 
+/** Docker healthcheck reads this file; it is touched only while the gateway is ready. */
+const HEARTBEAT_PATH = "/tmp/discord-bot-health";
+const HEARTBEAT_MS = 10_000;
+
+/**
+ * Best-effort error reply: the interaction may already be expired or acknowledged,
+ * and a throw here would become an unhandled rejection in the event listener.
+ */
+async function safeErrorReply(interaction: RepliableInteraction, err: unknown): Promise<void> {
+  const message =
+    err instanceof Error && err.name === "TimeoutError"
+      ? "RustTools API timed out — try again."
+      : err instanceof Error
+        ? err.message
+        : "Command failed";
+  const embed =
+    err instanceof ApiError && err.status === 403 ? permissionDeniedEmbed(message) : errorEmbed(message);
+
+  try {
+    if (interaction.deferred && !interaction.replied) {
+      await interaction.editReply({ embeds: [toApiEmbed(embed)] });
+    } else if (interaction.replied) {
+      await interaction.followUp({ embeds: [toApiEmbed(embed)], ephemeral: true });
+    } else {
+      await interaction.reply({ embeds: [toApiEmbed(embed)], ephemeral: true });
+    }
+  } catch (replyErr) {
+    console.error("Failed to send error reply:", replyErr);
+  }
+}
+
 async function main() {
   if (!env.botToken) throw new Error("DISCORD_BOT_TOKEN is required");
   if (!env.internalApiKey) throw new Error("INTERNAL_API_KEY is required");
@@ -430,6 +477,29 @@ async function main() {
   client.once(Events.ClientReady, (c) => {
     console.log(`Discord bot logged in as ${c.user.tag}`);
   });
+
+  client.on(Events.Error, (err) => {
+    console.error("Discord client error:", err);
+  });
+
+  // Liveness for the container healthcheck: a hung event loop stops refreshing it.
+  const heartbeat = setInterval(() => {
+    if (!client.isReady()) return;
+    try {
+      writeFileSync(HEARTBEAT_PATH, String(Date.now()));
+    } catch (err) {
+      console.error("Failed to write heartbeat:", err);
+    }
+  }, HEARTBEAT_MS);
+  heartbeat.unref();
+
+  const shutdown = (signal: NodeJS.Signals) => {
+    console.log(`Received ${signal}, shutting down`);
+    clearInterval(heartbeat);
+    void client.destroy().finally(() => process.exit(0));
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
 
   client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.isAutocomplete()) {
@@ -447,21 +517,16 @@ async function main() {
     if (interaction.isButton() && interaction.customId.startsWith("storage_recycle:")) {
       const entityDbId = interaction.customId.slice("storage_recycle:".length);
       try {
+        await interaction.deferReply({ ephemeral: true });
         const data = await internalFetch<{ embed: { title: string; description: string; color: number; fields: Array<{ name: string; value: string }> } }>(
           `/internal/storage/recycle/${encodeURIComponent(entityDbId)}`,
           interaction.user.id,
         );
-        await interaction.reply({
+        await interaction.editReply({
           embeds: [data.embed],
-          ephemeral: true,
         });
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Failed to load recycle breakdown";
-        const embed =
-          err instanceof ApiError && err.status === 403
-            ? permissionDeniedEmbed(message)
-            : errorEmbed(message);
-        await interaction.reply({ embeds: [toApiEmbed(embed)], ephemeral: true });
+        await safeErrorReply(interaction, err);
       }
       return;
     }
@@ -551,18 +616,7 @@ async function main() {
           await interaction.reply({ content: "Unknown command", ephemeral: true });
       }
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Command failed";
-      const embed =
-        err instanceof ApiError && err.status === 403
-          ? permissionDeniedEmbed(message)
-          : errorEmbed(message);
-      if (interaction.commandName === "pop" && interaction.deferred && !interaction.replied) {
-        await interaction.editReply({ embeds: [toApiEmbed(embed)] });
-      } else if (interaction.replied || interaction.deferred) {
-        await interaction.followUp({ embeds: [toApiEmbed(embed)], ephemeral: true });
-      } else {
-        await interaction.reply({ embeds: [toApiEmbed(embed)], ephemeral: true });
-      }
+      await safeErrorReply(interaction, err);
     }
   });
 

@@ -8,6 +8,7 @@ import { parseStorageEntityInfo, resolveStorageMonitorIcon } from "@rusttools/sh
 import { StorageContentsGrid, StorageUpkeepBanner } from "../components/StorageContentsGrid";
 import { StorageIconPicker } from "../components/StorageIconPicker";
 import { apiFetch } from "../lib/api";
+import { invalidateApiCache } from "../lib/api-cache";
 import { useWebSocket } from "../hooks/WebSocketProvider";
 import { useCan } from "../hooks/usePermissions";
 import { useActiveServer } from "../hooks/useActiveServer";
@@ -136,6 +137,7 @@ export function StoragePage() {
       method: "PATCH",
       body: JSON.stringify({ icon: shortname }),
     });
+    invalidateApiCache("/devices");
     const resolved = resolveStorageMonitorIcon({
       savedIcon: shortname,
       parsed: storage?.parsed ?? null,

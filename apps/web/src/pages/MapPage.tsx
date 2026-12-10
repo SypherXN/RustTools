@@ -26,7 +26,7 @@ import { useWebSocket } from "../hooks/WebSocketProvider";
 import { useCan } from "../hooks/usePermissions";
 import { useActiveServer } from "../hooks/useActiveServer";
 import { apiFetch } from "../lib/api";
-import { peekApiCache } from "../lib/api-cache";
+import { invalidateApiCache, peekApiCache } from "../lib/api-cache";
 import { LastUpdatedLine } from "../components/LastUpdatedLine";
 import { demoMapSize, demoMonuments, demoTeam, demoMapTransform, isDemoMode } from "../lib/demo";
 
@@ -99,6 +99,7 @@ export function MapPage() {
         method: "PATCH",
         body: JSON.stringify({ automationBase: patch }),
       });
+      invalidateApiCache("/automation-settings");
       setAutomationBase(res.automationBase);
       setLayers((prev) => ({ ...prev, base: true }));
       setError(null);
@@ -271,6 +272,7 @@ export function MapPage() {
   const deleteDrawing = async (id: string) => {
     try {
       await apiFetch(`/servers/active/map/drawings/${id}`, { method: "DELETE" });
+      invalidateApiCache(MAP_OVERLAYS_PATH);
       setDrawings((prev) => prev.filter((d) => d.id !== id));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete drawing");
@@ -280,6 +282,8 @@ export function MapPage() {
   const deletePin = async (id: string) => {
     try {
       await apiFetch(`/servers/active/map/pins/${id}`, { method: "DELETE" });
+      invalidateApiCache(MAP_OVERLAYS_PATH);
+      invalidateApiCache("/automation-settings");
       setPins((prev) => prev.filter((p) => p.id !== id));
       if (selection?.kind === "pin" && selection.pinId === id) {
         setSelection(null);
@@ -307,6 +311,8 @@ export function MapPage() {
           method: "POST",
           body: JSON.stringify({ label, notes, x: pendingPin.x, y: pendingPin.y }),
         });
+        invalidateApiCache(MAP_OVERLAYS_PATH);
+        invalidateApiCache("/automation-settings");
         setPins((prev) => [...prev, pin]);
         setPendingPin(null);
         setSelection({ kind: "pin", pinId: pin.id });
@@ -331,6 +337,7 @@ export function MapPage() {
             points: pendingDrawing.points,
           }),
         });
+        invalidateApiCache(MAP_OVERLAYS_PATH);
         setDrawings((prev) => [...prev, stroke]);
         setPendingDrawing(null);
         setSelection({ kind: "drawing", drawingId: stroke.id });

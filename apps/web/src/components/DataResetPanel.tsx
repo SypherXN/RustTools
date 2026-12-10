@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { apiFetch } from "../lib/api";
+import { invalidateApiCache } from "../lib/api-cache";
 import { DATA_RESET_SCOPE_LABELS, type DataResetScope } from "@rusttools/shared";
 
 const RESET_SCOPES = Object.keys(DATA_RESET_SCOPE_LABELS) as DataResetScope[];
@@ -21,6 +22,7 @@ export function DataResetPanel({ disabled }: { disabled: boolean }) {
         method: "POST",
         body: JSON.stringify({ scope }),
       });
+      invalidateApiCache();
       setMessage(result.detail);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Reset failed");

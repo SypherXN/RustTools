@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ProcgenMapStatus } from "@rusttools/shared";
 import { apiFetch, apiUpload } from "../lib/api";
+import { invalidateApiCache } from "../lib/api-cache";
 
 const PARSE_POLL_MS = 4_000;
 
@@ -59,6 +60,7 @@ export function ProcgenMapUpload() {
       const form = new FormData();
       form.append("file", file);
       await apiUpload<{ ok: boolean; parseStatus?: string }>("/servers/active/map/procgen/upload", form);
+      invalidateApiCache("/servers/active/map/procgen/status");
       setMessage("Map uploaded — parsing in the background (can take several minutes on large maps).");
       await refresh({ silent: true });
     } catch (err) {
@@ -74,6 +76,7 @@ export function ProcgenMapUpload() {
     setError(null);
     try {
       await apiFetch("/servers/active/map/procgen", { method: "DELETE" });
+      invalidateApiCache("/servers/active/map/procgen/status");
       setMessage("Procgen map data removed.");
       await refresh();
     } catch (err) {

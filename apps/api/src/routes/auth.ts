@@ -16,8 +16,9 @@ import {
   beginPendingLink,
   validateManualSteamId,
 } from "../lib/rust-link-pending.js";
-import { issueWsToken } from "../lib/ws-tokens.js";
+import { issueWsToken, revokeWsTokens } from "../lib/ws-tokens.js";
 import { registerDiscordOAuth } from "./auth-discord.js";
+import type { WsHub } from "../services/ws-hub.js";
 
 function authResponse(user: typeof users.$inferSelect, permissions: Awaited<ReturnType<typeof resolveUserPermissions>>) {
   return {
@@ -45,6 +46,7 @@ function authResponse(user: typeof users.$inferSelect, permissions: Awaited<Retu
 export async function registerAuthRoutes(
   app: FastifyInstance,
   db: Database,
+  wsHub: WsHub,
 ): Promise<void> {
   await registerDiscordOAuth(app, db);
 
@@ -175,8 +177,15 @@ export async function registerAuthRoutes(
   });
 
   app.get("/auth/ws-token", async (request, reply) => {
+    // Capture the watermark before the async capability lookup so a revocation
+    // (logout/blacklist/deletion) that lands mid-flight cannot mint a fresh token.
+    const watermarkAtStart = wsHub.currentWatermark();
     const user = await requireCapability(db, request, reply, "view");
     if (!user) return;
+
+    if (wsHub.isRevokedSince(user.id, watermarkAtStart)) {
+      return reply.status(401).send({ error: "Unauthorized" });
+    }
 
     return { token: issueWsToken(user.id) };
   });
@@ -187,6 +196,10 @@ export async function registerAuthRoutes(
 
     await db.delete(pushSubscriptions).where(eq(pushSubscriptions.userId, user.id));
     await db.delete(sessions).where(eq(sessions.userId, user.id));
+    // Sessions are gone in the DB; now synchronously kill live WS state so the
+    // socket cannot keep receiving events or a stale one-use token resurrect it.
+    revokeWsTokens(user.id);
+    wsHub.revokeUser(user.id);
     clearAuthCookies(reply);
     return { ok: true };
   });

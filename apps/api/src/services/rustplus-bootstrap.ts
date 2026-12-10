@@ -10,6 +10,7 @@ import {
 } from "@rusttools/rustplus-client";
 import { decrypt } from "../lib/crypto.js";
 import { markEntityValidated } from "../lib/entity-lifecycle.js";
+import { holdSwitchRestore, restorePendingSwitchJobs } from "../lib/switch-scheduler.js";
 import { checkServerWipe } from "../lib/wipe-tracker.js";
 import { decryptFcmConfig, getActiveFcmCredential } from "../lib/fcm-credentials.js";
 
@@ -114,34 +115,47 @@ export async function reconnectRustServer(
   rustPlus: RustPlusManager,
   server: typeof rustServers.$inferSelect,
 ): Promise<ServerCredentials> {
-  // Stop serving the previous runtime server before auth validation can fail:
-  // a relay pair that cannot connect must not leave the old server live.
+  // `connectionRestored` fires inside connectServer, before this server is
+  // active and before the wipe check could delete its pending switch reverts.
+  // Hold reverts for it until that check is done, then restore explicitly.
+  const releaseSwitchRestore = holdSwitchRestore(server.id);
   try {
-    await rustPlus.unsubscribeCamera();
-  } catch {
-    // No camera session; nothing to clear.
-  }
-  const previousActiveId = rustPlus.getStatus().activeServerId;
-  if (previousActiveId) {
-    await rustPlus.disconnectServer(previousActiveId, { dropCredentials: true });
-  }
+    // Stop serving the previous runtime server before auth validation can fail:
+    // a relay pair that cannot connect must not leave the old server live.
+    try {
+      await rustPlus.unsubscribeCamera();
+    } catch {
+      // No camera session; nothing to clear.
+    }
+    const previousActiveId = rustPlus.getStatus().activeServerId;
+    if (previousActiveId) {
+      await rustPlus.disconnectServer(previousActiveId, { dropCredentials: true });
+    }
 
-  const credentials = await buildServerConnectionCredentials(db, server);
-  await rustPlus.connectServer(credentials);
-  rustPlus.setActiveServer(server.id);
+    const credentials = await buildServerConnectionCredentials(db, server);
+    await rustPlus.connectServer(credentials);
+    rustPlus.setActiveServer(server.id);
 
-  try {
-    const info = await rustPlus.getServerInfo();
-    await checkServerWipe(db, rustPlus, server.id, info);
-  } catch (err) {
-    console.error(
-      `[RustPlus] Startup getInfo failed for ${server.name} — team/map grid labels may use defaults until Rust+ responds:`,
-      err instanceof Error ? err.message : err,
-    );
+    try {
+      const info = await rustPlus.getServerInfo();
+      await checkServerWipe(db, rustPlus, server.id, info);
+    } catch (err) {
+      console.error(
+        `[RustPlus] Startup getInfo failed for ${server.name} — team/map grid labels may use defaults until Rust+ responds:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+
+    releaseSwitchRestore();
+    void restorePendingSwitchJobs(db, rustPlus, server.id).catch((err) => {
+      console.error(`[RustPlus] Switch revert restore failed for ${server.name}:`, err);
+    });
+
+    scheduleEntityResubscribe(db, rustPlus, server.id);
+    return credentials;
+  } finally {
+    releaseSwitchRestore();
   }
-
-  scheduleEntityResubscribe(db, rustPlus, server.id);
-  return credentials;
 }
 
 export async function reconnectStoredServers(

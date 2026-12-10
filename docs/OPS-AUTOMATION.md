@@ -139,7 +139,7 @@ Replace `rusttools_rusttools-data` with the name from `docker volume ls` (suffix
 15 3 * * 0 cd /home/ubuntu/RustTools && ./scripts/backup-vm.sh >>/tmp/rusttools-backup.log 2>&1
 ```
 
-**Optional:** `BACKUP_PAUSE_API=true` before major upgrades; off-site: `BACKUP_REMOTE=remote:path rclone` (requires [rclone](https://rclone.org/install/) configured).
+**Optional:** `BACKUP_PAUSE_API=false` to skip pausing the API during backup (default is `true` for SQLite consistency); off-site: `BACKUP_REMOTE=remote:path rclone` (requires [rclone](https://rclone.org/install/) configured).
 
 **Files:** `scripts/backup-vm.sh`
 

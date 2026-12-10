@@ -7,6 +7,7 @@ import {
   teamBoardCategoryLabel,
 } from "@rusttools/shared";
 import { apiFetch } from "../lib/api";
+import { invalidateApiCache } from "../lib/api-cache";
 import { useCan } from "../hooks/usePermissions";
 import { useActiveServer } from "../hooks/useActiveServer";
 
@@ -216,6 +217,7 @@ export function TeamBoardPage() {
         });
         setMessage(formScope === "global" ? "General entry added." : "Server entry added.");
       }
+      invalidateApiCache(boardApiPath(formScope));
       resetForm();
       await load();
     } catch (err) {
@@ -232,6 +234,7 @@ export function TeamBoardPage() {
     setMessage(null);
     try {
       await apiFetch(boardApiPath(scope, entry.id), { method: "DELETE" });
+      invalidateApiCache(boardApiPath(scope));
       setMessage("Entry deleted.");
       if (editingId === entry.id) resetForm();
       await load();

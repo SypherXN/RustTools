@@ -15,6 +15,17 @@ export function consumeWsToken(token: string): string | null {
   return entry.userId;
 }
 
+/** Drop every outstanding one-use token for a user (logout, blacklist, deletion). */
+export function revokeWsTokens(userId: string): number {
+  let removed = 0;
+  for (const [token, entry] of tokens) {
+    if (entry.userId !== userId) continue;
+    tokens.delete(token);
+    removed += 1;
+  }
+  return removed;
+}
+
 setInterval(() => {
   const now = Date.now();
   for (const [token, entry] of tokens) {
