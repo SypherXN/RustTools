@@ -2,7 +2,9 @@ import {
   sqliteTable,
   text,
   integer,
+  real,
   primaryKey,
+  index,
   type AnySQLiteColumn,
 } from "drizzle-orm/sqlite-core";
 
@@ -154,6 +156,32 @@ export const rustEntities = sqliteTable("rust_entities", {
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
 });
+
+export const mapSensorMarkers = sqliteTable(
+  "map_sensor_markers",
+  {
+    id: text("id").primaryKey(),
+    serverId: text("server_id")
+      .notNull()
+      .references(() => rustServers.id, { onDelete: "cascade" }),
+    /** `hbhf` or `seismic` */
+    kind: text("kind").notNull(),
+    label: text("label").notNull(),
+    x: real("x").notNull(),
+    y: real("y").notNull(),
+    radiusMeters: real("radius_meters").notNull(),
+    /** Optional manual link to a paired Smart Alarm row (not a live sensor source). */
+    alarmEntityDbId: text("alarm_entity_db_id").references(() => rustEntities.id, {
+      onDelete: "set null",
+    }),
+    createdBy: text("created_by").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
+  },
+  (table) => ({
+    serverIdx: index("map_sensor_markers_server_idx").on(table.serverId),
+  }),
+);
 
 export const switchGroups = sqliteTable("switch_groups", {
   id: text("id").primaryKey(),

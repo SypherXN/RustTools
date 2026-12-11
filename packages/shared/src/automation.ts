@@ -9,7 +9,8 @@ export type AutomationTriggerType =
   | "team_presence_change"
   | "time_of_day"
   | "schedule_window"
-  | "interval";
+  | "interval"
+  | "raid_direction";
 
 /** Which teammates count for proximity rules. */
 export type TeamMemberFilter = "active" | "online" | "not_offline";
@@ -69,6 +70,18 @@ export interface AutomationTrigger {
   radiusGrid?: number;
   useServerBase?: boolean;
   mapPinId?: string;
+  /** raid_direction — one specific side (`side`, default) or several sides at once (`multiple`). */
+  raidMatch?: "side" | "multiple";
+  /** raid_direction side — operator-chosen label, e.g. "North" (1–40 chars). */
+  raidSide?: string;
+  /** raid_direction side — outer Smart Alarm DB id (same server). Must trigger first. */
+  raidOuterAlarmId?: string;
+  /** raid_direction side — inner Smart Alarm DB id (same server). Must trigger after the outer one. */
+  raidInnerAlarmId?: string;
+  /** raid_direction side — seconds the inner alarm may trail the outer one (integer 1–120, default 20). */
+  raidWindowSeconds?: number;
+  /** raid_direction — minimum seconds between runs of this rule (integer 0–600, default 60). */
+  raidCooldownSeconds?: number;
 }
 
 export interface AutomationCondition {

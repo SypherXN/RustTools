@@ -1180,7 +1180,11 @@ export function demoHandleApi<T>(path: string, init?: RequestInit): T | Promise<
       transform: demoMapTransform,
       team: demoTeam,
       monuments: demoMonuments,
+      serverId: "demo",
     } as T;
+  }
+  if (path === "/servers/active/map/sensors") {
+    return { serverId: "demo", sensors: [], smartAlarms: [] } as T;
   }
   if (path === "/servers/active/map/image") {
     return { map: { width: demoMapSize.width, height: demoMapSize.height, imageBase64: null } } as T;

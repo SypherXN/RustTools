@@ -5,6 +5,7 @@ import type {
   MapDrawingStroke,
   MapPin,
   MapProcgenLayers,
+  MapSensorMarker,
   ProcgenHeightData,
   ProcgenPath,
   ProcgenPrefabPoint,
@@ -17,6 +18,17 @@ import type { MapLayers, MapMonument, MapTeamMember } from "./MapOverlay";
 import type { MapFocusTarget, MapTrackTarget } from "./MapViewport";
 import type { MapClusterContext, MapSelection, MarkerSelection } from "../lib/map-clusters";
 import { resolveMapSelection } from "../lib/map-clusters";
+import { formatSensorRadius, mapSensorStyle } from "../lib/map-sensor-style";
+import { isSensorAlarmRecent, SENSOR_RECENT_BADGE } from "../lib/map-sensor-activity";
+
+const NO_RECENT_LINKS: ReadonlySet<string> = new Set();
+
+/** Stable default so an omitted prop never retriggers the dynamic redraw. */
+const NO_SENSORS: MapSensorMarker[] = [];
+
+/** The height endpoint adds `serverId`; older responses lack it and cannot confirm identity. */
+type HeightResponse = ProcgenHeightData & { serverId?: string };
+const MAX_HEIGHT_ATTEMPTS = 2;
 
 const SEA_LEVEL = 0;
 const WATER_LIFT = 0.35;
@@ -49,7 +61,7 @@ function pickSelectionFromHits(
       return resolveMapSelection(worldX, worldY, markerSelection, clusterCtx);
     }
 
-    if (selection?.kind === "pin" || selection?.kind === "drawing") {
+    if (selection?.kind === "pin" || selection?.kind === "drawing" || selection?.kind === "sensor") {
       return selection;
     }
   }
@@ -62,6 +74,7 @@ interface MapSelectionLookup {
   team: MapTeamMember[];
   pins: MapPin[];
   drawings: MapDrawingStroke[];
+  sensors: MapSensorMarker[];
 }
 
 function worldCoordsForSelection(
@@ -82,6 +95,10 @@ function worldCoordsForSelection(
     case "pin": {
       const pin = lookup.pins.find((p) => p.id === selection.pinId);
       return pin ? { worldX: pin.x, worldY: pin.y } : null;
+    }
+    case "sensor": {
+      const sensor = lookup.sensors.find((s) => s.id === selection.sensorId);
+      return sensor ? { worldX: sensor.x, worldY: sensor.y } : null;
     }
     case "drawing": {
       const drawing = lookup.drawings.find((d) => d.id === selection.drawingId);
@@ -182,6 +199,12 @@ interface Map3DViewProps {
   layers: MapLayers;
   drawings: MapDrawingStroke[];
   pins: MapPin[];
+  /** Visible sensors for the rendered map's server; omit or pass [] to draw none. */
+  sensors?: MapSensorMarker[];
+  /** Server the rendered map belongs to. Sensors wait for terrain with this same identity. */
+  expectedServerId?: string | null;
+  /** Marker + alarm keys with a recent rise (see `markerAlarmKey`); matching sensors are possible sources. */
+  recentAlarmLinks?: ReadonlySet<string>;
   showTeamOverlays: boolean;
   procgenLayers: MapProcgenLayers;
   procgenPaths: ProcgenPath[];
@@ -605,6 +628,149 @@ function addAutomationBase3D(
   return objects;
 }
 
+function makeSensorSprite(
+  kind: MapSensorMarker["kind"],
+  label: string,
+  radiusMeters: number,
+  alarmRecent = false,
+): THREE.Sprite {
+  const style = mapSensorStyle(kind);
+  // An active sprite gets a banner tab above the box, so state is text, not only color.
+  const banner = alarmRecent ? 40 : 0;
+  const canvas = document.createElement("canvas");
+  canvas.width = 320;
+  canvas.height = 128 + banner;
+  const ctx = canvas.getContext("2d")!;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (alarmRecent) {
+    ctx.fillStyle = "#fde047";
+    ctx.beginPath();
+    ctx.roundRect(10, 4, 300, 34, 10);
+    ctx.fill();
+    ctx.fillStyle = "#0f1419";
+    ctx.font = "bold 17px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(`⚠ ${SENSOR_RECENT_BADGE}`, 160, 22);
+  }
+  ctx.fillStyle = "rgba(2, 6, 23, 0.78)";
+  ctx.strokeStyle = alarmRecent ? "#fde047" : style.color;
+  ctx.lineWidth = alarmRecent ? 7 : 5;
+  if (style.dashed) ctx.setLineDash([14, 8]);
+  ctx.beginPath();
+  ctx.roundRect(10, 14 + banner, 300, 100, 18);
+  ctx.fill();
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Shape icon differs per kind (diamond vs triangle), not just color.
+  ctx.fillStyle = style.color;
+  ctx.beginPath();
+  if (kind === "hbhf") {
+    ctx.moveTo(42, 38 + banner);
+    ctx.lineTo(62, 64 + banner);
+    ctx.lineTo(42, 90 + banner);
+    ctx.lineTo(22, 64 + banner);
+  } else {
+    ctx.moveTo(42, 38 + banner);
+    ctx.lineTo(64, 90 + banner);
+    ctx.lineTo(20, 90 + banner);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = style.color;
+  ctx.font = "bold 20px system-ui, sans-serif";
+  ctx.fillText(`${kind === "hbhf" ? "HBHF" : "SEISMIC"} · ${formatSensorRadius(radiusMeters)}`, 78, 44 + banner);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 26px system-ui, sans-serif";
+  ctx.fillText(label.length > 14 ? `${label.slice(0, 13)}…` : label, 78, 80 + banner);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: false }));
+  sprite.scale.set(300, (canvas.height / 128) * 120, 1);
+  return sprite;
+}
+
+/**
+ * Sensor center sprite (selectable) plus a terrain-conforming range ring. The ring
+ * uses the stored radius directly in horizontal world meters (one scene unit = one
+ * meter) and the same height sampler as the center; it is never pickable.
+ */
+function addSensors3D(
+  parent: THREE.Object3D,
+  terrain: ProcgenHeightData,
+  sensors: MapSensorMarker[],
+  recentAlarmLinks: ReadonlySet<string>,
+): SelectableObject[] {
+  const objects: SelectableObject[] = [];
+  for (const sensor of sensors) {
+    if (!Number.isFinite(sensor.x) || !Number.isFinite(sensor.y)) continue;
+    const style = mapSensorStyle(sensor.kind);
+    const alarmRecent = isSensorAlarmRecent(sensor, recentAlarmLinks);
+
+    if (Number.isFinite(sensor.radiusMeters) && sensor.radiusMeters > 0) {
+      const segments = 96;
+      const ringPoints: THREE.Vector3[] = [];
+      for (let i = 0; i <= segments; i++) {
+        const angle = (i / segments) * Math.PI * 2;
+        ringPoints.push(
+          worldPoint3D(
+            terrain,
+            sensor.x + Math.cos(angle) * sensor.radiusMeters,
+            sensor.y + Math.sin(angle) * sensor.radiusMeters,
+            14,
+          ),
+        );
+      }
+      const geometry = new THREE.BufferGeometry().setFromPoints(ringPoints);
+      const material = style.dashed
+        ? new THREE.LineDashedMaterial({
+          color: new THREE.Color(style.color),
+          dashSize: Math.max(3, sensor.radiusMeters * 0.06),
+          gapSize: Math.max(2, sensor.radiusMeters * 0.04),
+          transparent: true,
+          opacity: 0.95,
+          depthTest: false,
+        })
+        : new THREE.LineBasicMaterial({
+          color: new THREE.Color(style.color),
+          transparent: true,
+          opacity: 0.95,
+          depthTest: false,
+        });
+      const ring = new THREE.Line(geometry, material);
+      if (style.dashed) ring.computeLineDistances();
+      ring.renderOrder = 37;
+      ring.raycast = () => {};
+      parent.add(ring);
+
+      if (alarmRecent) {
+        // Same radius and sampled points, drawn as a bright halo line just above the type ring
+        // (the type ring keeps its own color and solid/dashed pattern).
+        const halo = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(ringPoints.map((p) => p.clone().setY(p.y + 4))),
+          new THREE.LineBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.95, depthTest: false }),
+        );
+        halo.renderOrder = 38;
+        halo.raycast = () => {};
+        parent.add(halo);
+      }
+    }
+
+    const sprite = makeSensorSprite(sensor.kind, sensor.label, sensor.radiusMeters, alarmRecent) as SelectableObject;
+    sprite.position.copy(worldPoint3D(terrain, sensor.x, sensor.y, 100));
+    sprite.renderOrder = 41;
+    sprite.userData.selection = { kind: "sensor", sensorId: sensor.id };
+    parent.add(sprite);
+    objects.push(sprite);
+  }
+  return objects;
+}
+
 async function loadAuthenticatedTexture(
   path: string,
   onLoaded: (texture: THREE.Texture) => void,
@@ -805,6 +971,9 @@ export function Map3DView({
   layers,
   drawings,
   pins,
+  sensors = NO_SENSORS,
+  expectedServerId = null,
+  recentAlarmLinks = NO_RECENT_LINKS,
   showTeamOverlays,
   procgenLayers,
   procgenPaths,
@@ -817,8 +986,22 @@ export function Map3DView({
   onSelect,
 }: Map3DViewProps) {
   const mountRef = useRef<HTMLDivElement>(null);
-  const [heightData, setHeightData] = useState<ProcgenHeightData | null>(null);
+  // Height responses carry the server they were built for. Keep that identity apart from
+  // the geometry: terrain (and sensors drawn on it) is used only once it matches the map.
+  const [heightResponse, setHeightResponse] = useState<{ data: HeightResponse; attempt: number } | null>(null);
+  const [heightAttempt, setHeightAttempt] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const heightIdentity = heightResponse?.data.serverId ?? null;
+  const heightMismatch =
+    expectedServerId != null && heightIdentity != null && heightIdentity !== expectedServerId;
+  const heightMismatchFinal =
+    heightMismatch && (heightResponse?.attempt ?? 0) >= MAX_HEIGHT_ATTEMPTS - 1;
+  const heightRetryDue =
+    heightMismatch && heightResponse?.attempt === heightAttempt && heightAttempt < MAX_HEIGHT_ATTEMPTS - 1;
+  const heightData: ProcgenHeightData | null =
+    heightResponse && !heightMismatch ? heightResponse.data : null;
+  /** Sensors are drawn only on terrain whose identity is confirmed to match the map. */
+  const sceneSensors = expectedServerId != null && heightIdentity === expectedServerId ? sensors : NO_SENSORS;
   const cameraPersistRef = useRef<CameraPersist | null>(null);
   const cameraApiRef = useRef<CameraApi | null>(null);
   const onSelectRef = useRef(onSelect);
@@ -832,17 +1015,31 @@ export function Map3DView({
     team: [],
     pins: [],
     drawings: [],
+    sensors: [],
   });
-  selectionLookupRef.current = { monuments, team, pins, drawings };
+  selectionLookupRef.current = { monuments, team, pins, drawings, sensors };
   const lastFocusKeyRef = useRef("");
   const [sceneReady, setSceneReady] = useState(0);
   const runtimeRef = useRef<Map3DRuntime | null>(null);
 
   useEffect(() => {
-    void apiFetch<ProcgenHeightData>("/servers/active/map/procgen/height")
-      .then(setHeightData)
-      .catch((err) => setLoadError(err instanceof Error ? err.message : "Height data unavailable"));
-  }, []);
+    let cancelled = false;
+    void apiFetch<HeightResponse>("/servers/active/map/procgen/height")
+      .then((data) => {
+        if (!cancelled) setHeightResponse({ data, attempt: heightAttempt });
+      })
+      .catch((err) => {
+        if (!cancelled) setLoadError(err instanceof Error ? err.message : "Height data unavailable");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [heightAttempt]);
+
+  // Bounded re-fetch when the terrain belongs to a different server than the map.
+  useEffect(() => {
+    if (heightRetryDue) setHeightAttempt((n) => n + 1);
+  }, [heightRetryDue]);
 
   useEffect(() => {
     if (!selection && !focusTarget) {
@@ -1233,6 +1430,7 @@ export function Map3DView({
     addProcgenPrefabs3D(runtime.dynamicGroup, heightData, procgenPrefabs, procgenLayers);
     const drawingObjects = addDrawings3D(runtime.dynamicGroup, heightData, drawings, showTeamOverlays);
     const pinObjects = addPins3D(runtime.dynamicGroup, heightData, pins, showTeamOverlays);
+    const sensorObjects = addSensors3D(runtime.dynamicGroup, heightData, sceneSensors, recentAlarmLinks);
     const markerObjects = addMapMarkers3D(
       runtime.dynamicGroup,
       heightData,
@@ -1241,7 +1439,7 @@ export function Map3DView({
       layers,
     );
 
-    runtime.selectableObjects = [...markerObjects, ...drawingObjects, ...pinObjects];
+    runtime.selectableObjects = [...sensorObjects, ...markerObjects, ...drawingObjects, ...pinObjects];
     runtime.clusterCtx = {
       team: team.filter((m) => m.locationKnown !== false && m.x != null && m.y != null),
       monuments,
@@ -1257,6 +1455,8 @@ export function Map3DView({
     automationBase,
     drawings,
     pins,
+    sceneSensors,
+    recentAlarmLinks,
     showTeamOverlays,
     procgenLayers.paths,
     procgenLayers.caves,
@@ -1267,6 +1467,14 @@ export function Map3DView({
 
   if (loadError) {
     return <p className="muted map-3d-error">{loadError}. Upload a .map file in Settings first.</p>;
+  }
+
+  if (heightMismatchFinal) {
+    return (
+      <p className="muted map-3d-error">
+        The 3D terrain belongs to a different server than this map. Reload the page once the active server settles.
+      </p>
+    );
   }
 
   if (!heightData) {

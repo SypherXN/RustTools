@@ -1633,6 +1633,8 @@
 .map-drawing-wrap {
   position: absolute;
   inset: 0;
+  /* Transparent to the map beneath; the editable svg and marks opt back in. */
+  pointer-events: none;
 }
 
 .map-drawing-form {

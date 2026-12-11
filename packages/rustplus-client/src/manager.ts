@@ -135,6 +135,11 @@ export interface RustPlusManagerOptions {
 export interface RustRequestTarget {
   serverId?: string;
   signal?: AbortSignal;
+  /**
+   * Connection epoch captured when the caller's evidence was gathered. Checked at every actual
+   * send and retry, so an A -> B -> A selection (same server id again) is still rejected.
+   */
+  epoch?: number;
 }
 
 interface ActiveConnection {
@@ -258,11 +263,17 @@ function withRustTimeout<T>(
   timeoutMs = REQUEST_TIMEOUT_MS,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const timer = setTimeout(() => {
+      settled = true;
       reject(new Error(`${label} timed out`));
     }, timeoutMs);
 
     send((message) => {
+      // A late answer after the timeout (or a duplicate callback) must not reach `pick`: pickers
+      // may write caches or emit events for a request that was already reported as failed.
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       if (message.response?.error) {
         reject(normalizeRustPlusError(message.response.error.error, `${label} failed`));
@@ -424,11 +435,43 @@ export class RustPlusManager {
     }
   }
 
-  private clearConnectionState(): void {
+  /**
+   * Bumped whenever the active server or any connection changes (connect, drop, removal, active
+   * server selection). Lets a caller detect that work started under one connection is stale.
+   */
+  private connectionEpoch = 0;
+
+  getConnectionEpoch(): number {
+    return this.connectionEpoch;
+  }
+
+  /**
+   * Start a new epoch. Caches and in-flight reads are not keyed by server, so they are dropped
+   * with every epoch change; a request that started under an older epoch must check
+   * `connectionEpoch` before writing its result back (see cachedRead / subscribeEntity).
+   */
+  private bumpEpoch(): void {
+    this.connectionEpoch += 1;
     this.readCache.clear();
     this.readInflight.clear();
     this.entityInfoCache.clear();
+  }
+
+  private clearConnectionState(): void {
+    this.bumpEpoch();
     this.clearRustQueue();
+  }
+
+  /** Run a read; when bound, validate the target before and after (cached or fresh alike). */
+  private async withTarget<T>(
+    target: RustRequestTarget | undefined,
+    read: () => Promise<T>,
+  ): Promise<T> {
+    if (!target) return read();
+    this.getActiveConnection(target);
+    const result = await read();
+    this.getActiveConnection(target);
+    return result;
   }
 
   private async cachedReadWithStale<T>(
@@ -463,14 +506,17 @@ export class RustPlusManager {
     const inflight = this.readInflight.get(key);
     if (inflight) return inflight as Promise<T>;
 
-    const promise = fetch()
+    // A late answer from before an epoch change must neither refill the (cleared) cache nor
+    // remove a newer in-flight read for the same key.
+    const epoch = this.connectionEpoch;
+    const promise: Promise<T> = fetch()
       .then((value) => {
-        this.readCache.set(key, { at: Date.now(), value });
-        this.readInflight.delete(key);
+        if (epoch === this.connectionEpoch) this.readCache.set(key, { at: Date.now(), value });
+        if (this.readInflight.get(key) === promise) this.readInflight.delete(key);
         return value;
       })
       .catch((err) => {
-        this.readInflight.delete(key);
+        if (this.readInflight.get(key) === promise) this.readInflight.delete(key);
         throw err;
       });
     this.readInflight.set(key, promise);
@@ -558,6 +604,7 @@ export class RustPlusManager {
 
     const conn = { credentials, client, subscribedEntities };
     this.connections.set(id, conn);
+    this.bumpEpoch();
     this.reconnectAttemptsByServer.set(id, 0);
     this.clearReconnectTimer(id);
 
@@ -628,7 +675,8 @@ export class RustPlusManager {
     if (broadcast.entityChanged) {
       const payload = broadcast.entityChanged as { entityId?: number; payload?: unknown };
       if (payload.entityId != null) {
-        if (payload.payload != null) {
+        // entityInfoCache is keyed by entity id only, so only the active server may feed it.
+        if (payload.payload != null && serverId === this.activeServerId) {
           this.entityInfoCache.set(payload.entityId, {
             at: Date.now(),
             value: payload.payload,
@@ -726,10 +774,16 @@ export class RustPlusManager {
 
     const entityIds = [...newConn.subscribedEntities];
     newConn.subscribedEntities.clear();
+    // subscribeEntity only talks to the active connection. Re-subscribe on this server only
+    // while it is the active one, bound to this server and the epoch it came back in; if the
+    // selection or connection changes mid-loop, stop rather than subscribe this server's entity
+    // ids on whichever server is active now. (Entities are then re-subscribed on demand.)
+    if (this.activeServerId !== serverId) return;
+    const target: RustRequestTarget = { serverId, epoch: this.connectionEpoch };
     for (const entityId of entityIds) {
-      if (this.connections.get(serverId) !== newConn) return;
+      if (this.connections.get(serverId) !== newConn || this.connectionEpoch !== target.epoch) return;
       try {
-        await this.subscribeEntity(entityId);
+        await this.subscribeEntity(entityId, target);
       } catch (err) {
         console.error(`[RustPlus] Failed to re-subscribe entity ${entityId}:`, err);
       }
@@ -767,6 +821,7 @@ export class RustPlusManager {
     this.connections.delete(serverId);
     if (this.activeServerId === serverId) {
       this.activeServerId = this.connections.keys().next().value ?? null;
+      this.bumpEpoch();
     }
     if (conn) {
       this.clearConnectionState();
@@ -797,6 +852,8 @@ export class RustPlusManager {
       throw new Error(`Server ${serverId} is not connected`);
     }
     this.activeServerId = serverId;
+    // Also drops every cache/in-flight read: none of them is keyed by server.
+    this.bumpEpoch();
   }
 
   private getActiveConnection(target?: RustRequestTarget): ActiveConnection {
@@ -806,6 +863,9 @@ export class RustPlusManager {
     }
     if (target?.serverId !== undefined && this.activeServerId !== target.serverId) {
       throw new Error(`Rust+ server ${target.serverId} is not the active connection`);
+    }
+    if (target?.epoch !== undefined && target.epoch !== this.connectionEpoch) {
+      throw new Error("Rust+ connection changed since this request was bound");
     }
     const conn = this.connections.get(this.activeServerId);
     if (!conn) {
@@ -824,44 +884,67 @@ export class RustPlusManager {
       if (activeConn.subscribedEntities.has(entityId)) return Promise.resolve();
       return withRustRetry("subscribeEntity", () => {
         const attemptConn = this.getActiveConnection(target);
+        const sentEpoch = this.connectionEpoch;
         return withRustTimeout(
           "subscribeEntity",
           (cb) => attemptConn.client.getEntityInfo(entityId, cb),
           (m) => {
+            // A response that outlived its epoch (server switch, reconnect) belongs to a
+            // connection state that no longer exists: it must not fill the cache, mark the
+            // entity subscribed on a replaced connection, or seed anyone's baseline.
+            if (sentEpoch !== this.connectionEpoch) return;
             const entityInfo = m.response?.entityInfo;
             if (entityInfo != null) {
               this.entityInfoCache.set(entityId, { at: Date.now(), value: entityInfo });
             }
             attemptConn.subscribedEntities.add(entityId);
+            if (entityInfo != null) {
+              this.eventBus.emit({
+                type: "entityBaseline",
+                serverId: attemptConn.credentials.id,
+                entityId,
+                epoch: sentEpoch,
+                info: entityInfo,
+              });
+            }
           },
         );
       });
     });
   }
 
-  async getEntityInfo(entityId: number): Promise<unknown> {
-    const cached = this.readEntityInfoCache(entityId);
-    if (cached != null) return cached;
+  async getEntityInfo(entityId: number, target?: RustRequestTarget): Promise<unknown> {
+    return this.withTarget(target, async () => {
+      const cached = this.readEntityInfoCache(entityId);
+      if (cached != null) return cached;
 
-    await this.subscribeEntity(entityId);
+      await this.subscribeEntity(entityId, target);
 
-    const afterSubscribe = this.readEntityInfoCache(entityId);
-    if (afterSubscribe != null) return afterSubscribe;
+      const afterSubscribe = this.readEntityInfoCache(entityId);
+      if (afterSubscribe != null) return afterSubscribe;
 
-    const info = await this.enqueueEntityRustRequest(() => {
-      const conn = this.getActiveConnection();
-      return withRustRetry("getEntityInfo", () =>
-        withRustTimeout(
-          "getEntityInfo",
-          (cb) => conn.client.getEntityInfo(entityId, cb),
-          (m) => m.response?.entityInfo,
-        ),
-      );
+      const read = await this.enqueueEntityRustRequest(() => {
+        // Connection and epoch are captured together, once, at the real send and never
+        // refreshed on retry: a retry after a server switch must neither go out on the newly
+        // active server nor stamp this connection's answer with the new epoch.
+        const conn = this.getActiveConnection(target);
+        const sentEpoch = this.connectionEpoch;
+        return withRustRetry("getEntityInfo", () => {
+          // A bound caller is re-validated on every attempt (throws once server/epoch moved);
+          // an unbound caller keeps its original connection.
+          if (target) this.getActiveConnection(target);
+          return withRustTimeout(
+            "getEntityInfo",
+            (cb) => conn.client.getEntityInfo(entityId, cb),
+            (m) => m.response?.entityInfo,
+          );
+        }).then((info) => ({ info, sentEpoch }));
+      });
+      if (read.info != null && read.sentEpoch === this.connectionEpoch) {
+        this.entityInfoCache.set(entityId, { at: Date.now(), value: read.info });
+      }
+      return read.info;
     });
-    if (info != null) {
-      this.entityInfoCache.set(entityId, { at: Date.now(), value: info });
-    }
-    return info;
   }
 
   private readEntityInfoCache(entityId: number): unknown | null {
@@ -895,30 +978,41 @@ export class RustPlusManager {
     this.entityInfoCache.delete(entityId);
   }
 
-  async getServerInfo(): Promise<unknown> {
-    return this.cachedReadWithStale("serverInfo", async () => {
-      const conn = this.getActiveConnection();
-      return this.enqueueRustRequest(() =>
-        withRustRetry("getInfo", () =>
-          withRustTimeout("getInfo", (cb) => conn.client.getInfo(cb), (m) => m.response?.info),
-        ),
-      );
-    });
+  /**
+   * `target` binds the read to a server and epoch: it is validated before, at each real send or
+   * retry, and after the read, so a source-bound caller never receives (or caches) another
+   * server's answer. Without a target the behaviour is unchanged.
+   */
+  async getServerInfo(target?: RustRequestTarget): Promise<unknown> {
+    return this.withTarget(target, () =>
+      this.cachedReadWithStale("serverInfo", async () => {
+        const conn = this.getActiveConnection(target);
+        return this.enqueueRustRequest(() =>
+          withRustRetry("getInfo", () => {
+            const attemptConn = target ? this.getActiveConnection(target) : conn;
+            return withRustTimeout("getInfo", (cb) => attemptConn.client.getInfo(cb), (m) => m.response?.info);
+          }),
+        );
+      }),
+    );
   }
 
-  async getTeamInfo(): Promise<unknown> {
-    return this.cachedReadWithStale("teamInfo", async () => {
-      const conn = this.getActiveConnection();
-      return this.enqueueRustRequest(() =>
-        withRustRetry("getTeamInfo", () =>
-          withRustTimeout(
-            "getTeamInfo",
-            (cb) => conn.client.getTeamInfo(cb),
-            (m) => m.response?.teamInfo,
-          ),
-        ),
-      );
-    });
+  async getTeamInfo(target?: RustRequestTarget): Promise<unknown> {
+    return this.withTarget(target, () =>
+      this.cachedReadWithStale("teamInfo", async () => {
+        const conn = this.getActiveConnection(target);
+        return this.enqueueRustRequest(() =>
+          withRustRetry("getTeamInfo", () => {
+            const attemptConn = target ? this.getActiveConnection(target) : conn;
+            return withRustTimeout(
+              "getTeamInfo",
+              (cb) => attemptConn.client.getTeamInfo(cb),
+              (m) => m.response?.teamInfo,
+            );
+          }),
+        );
+      }),
+    );
   }
 
   async getTeamChat(): Promise<unknown[]> {
@@ -952,19 +1046,22 @@ export class RustPlusManager {
   }
 
   /** Calls onStale before returning the fallback, not on a fresh cache hit. */
-  async getTime(onStale?: () => void): Promise<unknown> {
-    return this.cachedReadWithStale(
-      "time",
-      async () => {
-        const conn = this.getActiveConnection();
-        return this.enqueueRustRequest(() =>
-          withRustRetry("getTime", () =>
-            withRustTimeout("getTime", (cb) => conn.client.getTime(cb), (m) => m.response?.time),
-          ),
-        );
-      },
-      undefined,
-      onStale,
+  async getTime(onStale?: () => void, target?: RustRequestTarget): Promise<unknown> {
+    return this.withTarget(target, () =>
+      this.cachedReadWithStale(
+        "time",
+        async () => {
+          const conn = this.getActiveConnection(target);
+          return this.enqueueRustRequest(() =>
+            withRustRetry("getTime", () => {
+              const attemptConn = target ? this.getActiveConnection(target) : conn;
+              return withRustTimeout("getTime", (cb) => attemptConn.client.getTime(cb), (m) => m.response?.time);
+            }),
+          );
+        },
+        undefined,
+        onStale,
+      ),
     );
   }
 
@@ -1002,9 +1099,10 @@ export class RustPlusManager {
     );
   }
 
-  async sendTeamMessage(message: string): Promise<void> {
+  async sendTeamMessage(message: string, target?: RustRequestTarget): Promise<void> {
     await this.enqueueRustRequest(() => {
-      const conn = this.getActiveConnection();
+      // Bound at the real send: a queued message must not go out on another server.
+      const conn = this.getActiveConnection(target);
       // Chat is not idempotent: never retry. The server may accept the message
       // and lose the ack, so a retry would send it twice.
       return withRustTimeout(

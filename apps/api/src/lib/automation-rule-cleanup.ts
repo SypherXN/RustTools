@@ -24,6 +24,7 @@ function parseRuleRow(row: typeof automationRules.$inferSelect): AutomationRuleR
 
 function ruleReferencesEntity(rule: AutomationRuleRecord, entityId: string): boolean {
   if (rule.trigger.entityId === entityId) return true;
+  if (rule.trigger.raidOuterAlarmId === entityId || rule.trigger.raidInnerAlarmId === entityId) return true;
   if (rule.conditions.some((c) => c.entityId === entityId)) return true;
   if (rule.actions.some((a) => a.entityId === entityId)) return true;
   return false;

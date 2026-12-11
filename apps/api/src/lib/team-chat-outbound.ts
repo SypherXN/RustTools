@@ -1,5 +1,9 @@
 import type { Database } from "@rusttools/db";
-import type { RustPlusManager, NotificationService } from "@rusttools/rustplus-client";
+import type {
+  RustPlusManager,
+  NotificationService,
+  RustRequestTarget,
+} from "@rusttools/rustplus-client";
 import type { TeamChatMessage } from "@rusttools/shared";
 import { formatAttributedTeamChatMessage } from "@rusttools/shared";
 import { getWorldSize, parseTeamRoster } from "./rust-data.js";
@@ -76,9 +80,11 @@ export async function sendTeamChatIfUnmuted(
   serverId: string,
   message: string,
   force = false,
+  target?: RustRequestTarget,
 ): Promise<boolean> {
   if (!force && (await isTeamChatBotMuted(db, serverId))) return false;
-  await rustPlus.sendTeamMessage(message);
+  if (target) await rustPlus.sendTeamMessage(message, target);
+  else await rustPlus.sendTeamMessage(message);
   return true;
 }
 

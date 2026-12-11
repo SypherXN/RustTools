@@ -26,6 +26,7 @@ export {
   type ServerCredentials,
   type ServerConnectionCredentials,
   type EntityPairingPayload,
+  type RustRequestTarget,
   type RustPlusManagerOptions,
 } from "./manager.js";
 export type { CompanionAuth } from "@rusttools/shared";

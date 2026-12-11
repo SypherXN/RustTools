@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { eq } from "drizzle-orm";
-import type { ProcgenOverlayId } from "../lib/procgen/types.js";
+import type { ProcgenHeightData, ProcgenOverlayId } from "../lib/procgen/types.js";
 import type { Database } from "@rusttools/db";
 import { rustServers } from "@rusttools/db";
 import type { RustPlusManager } from "@rusttools/rustplus-client";
@@ -138,8 +138,11 @@ export async function registerProcgenMapRoutes(
     const active = await getActiveServer(deps.db);
     if (!active) return reply.status(404).send({ error: "No active server" });
 
-    const height = await readProcgenJson(active.id, "height");
+    // Label the payload from the same row used to read the file; a concurrent
+    // active-server switch cannot make this geometry look like another server's.
+    const serverId = active.id;
+    const height = await readProcgenJson<ProcgenHeightData>(serverId, "height");
     if (!height) return reply.status(404).send({ error: "Height data not available" });
-    return height;
+    return { ...height, serverId };
   });
 }

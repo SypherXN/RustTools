@@ -1,7 +1,11 @@
 import { eq } from "drizzle-orm";
 import type { Database } from "@rusttools/db";
 import { automationRules, rustEntities, switchGroupMembers } from "@rusttools/db";
-import type { RustPlusManager, NotificationService } from "@rusttools/rustplus-client";
+import type {
+  RustPlusManager,
+  NotificationService,
+  RustRequestTarget,
+} from "@rusttools/rustplus-client";
 import type {
   AutomationAction,
   AutomationCondition,
@@ -15,10 +19,12 @@ import {
   isLocalTimeInScheduleWindow,
   parseStorageEntityInfo,
   buildDiscordPingContent,
+  raidUnsafeActionReason,
+  explicitEntityStateValue,
 } from "@rusttools/shared";
 import { resolveAutomationPoint } from "./automation-base.js";
 import { getServerNotificationSettings } from "./server-notification-settings.js";
-import { parseTeamRoster, getWorldSize } from "./rust-data.js";
+import { parseTeamRoster, getWorldSize, parseInGameTime } from "./rust-data.js";
 import { applyTeamTrackingWithSettings } from "./team-tracker.js";
 import type { AutomationBaseSettings, TeamRosterMember } from "@rusttools/shared";
 import { resolveDefaultGuildChannelId } from "./discord-channels.js";
@@ -39,8 +45,10 @@ function parseRule(row: typeof automationRules.$inferSelect): AutomationRuleReco
   };
 }
 
-interface ConditionContext {
+export interface ConditionContext {
   isDay: boolean;
+  /** False only for source-bound runs whose Rust+ time carried no usable day/night phase. */
+  isDayKnown: boolean;
   anyOnline: boolean;
   allOffline: boolean;
   teamMembers: TeamRosterMember[];
@@ -52,27 +60,37 @@ async function loadConditionContext(
   db: Database,
   rustPlus: RustPlusManager,
   serverId: string,
+  bound?: BoundExecution,
 ): Promise<ConditionContext | null> {
   try {
+    // Source-bound runs read through the bound target so a late answer from another server (or
+    // connection epoch) is rejected by the manager instead of being evaluated.
     const [time, team, info, settings] = await Promise.all([
-      rustPlus.getTime(),
-      rustPlus.getTeamInfo(),
-      rustPlus.getServerInfo(),
+      bound ? rustPlus.getTime(undefined, bound.target) : rustPlus.getTime(),
+      bound ? rustPlus.getTeamInfo(bound.target) : rustPlus.getTeamInfo(),
+      bound ? rustPlus.getServerInfo(bound.target) : rustPlus.getServerInfo(),
       getServerNotificationSettings(db, serverId),
     ]);
     const worldSize = getWorldSize(info) ?? 4000;
     const parsed = parseTeamRoster(team, worldSize);
+    bound?.guard();
     const tracked = await applyTeamTrackingWithSettings(db, serverId, parsed, worldSize);
     const members = tracked.team.members;
+    // Rust+ AppTime carries `time/sunrise/sunset`, not `isDay`. Existing rules keep their
+    // long-standing reading; a source-bound (raid) run derives the phase properly and treats an
+    // unknown phase as "unknown" (time conditions then fail closed).
+    const phase = bound ? parseInGameTime(time).isDay : undefined;
     return {
-      isDay: (time as { isDay?: boolean }).isDay !== false,
+      isDay: bound ? phase === true : (time as { isDay?: boolean }).isDay !== false,
+      isDayKnown: bound ? phase !== undefined : true,
       anyOnline: members.some((m) => m.isOnline),
       allOffline: members.every((m) => !m.isOnline),
       teamMembers: members,
       worldSize,
       serverBase: settings.automationBase,
     };
-  } catch {
+  } catch (err) {
+    if (bound && err instanceof RaidStaleError) throw err;
     return null;
   }
 }
@@ -100,22 +118,36 @@ async function evaluateProximityCondition(
   );
 }
 
-async function conditionsMet(
+/**
+ * Source-server binding for rules that must never act on another server (raid direction).
+ * `target` pins every Rust+ send to the source server at the real send; `guard` throws once the
+ * connection epoch moved or the pending evidence went stale, and is checked between awaits.
+ */
+export interface BoundExecution {
+  target: RustRequestTarget;
+  guard: () => void;
+}
+
+export async function conditionsMet(
   db: Database,
   rustPlus: RustPlusManager,
   serverId: string,
   conditions: AutomationCondition[],
   ctx?: ConditionContext,
   switchStateCache?: Map<number, boolean | null>,
+  bound?: BoundExecution,
 ): Promise<boolean> {
   if (conditions.length === 0) return true;
 
-  const context = ctx ?? (await loadConditionContext(db, rustPlus, serverId));
+  bound?.guard();
+  const context = ctx ?? (await loadConditionContext(db, rustPlus, serverId, bound));
+  bound?.guard();
   if (!context) return false;
 
-  const { isDay, anyOnline, allOffline } = context;
+  const { isDay, isDayKnown, anyOnline, allOffline } = context;
 
   for (const condition of conditions) {
+    bound?.guard();
     switch (condition.type) {
       case "switch_is": {
         if (!condition.entityId) return false;
@@ -125,11 +157,25 @@ async function conditionsMet(
           .where(eq(rustEntities.id, condition.entityId))
           .limit(1);
         if (!entity) return false;
+        if (bound && entity.serverId !== serverId) return false;
         let state = switchStateCache?.get(entity.entityId);
         if (state === undefined) {
-          state = await getSwitchState(rustPlus, entity.entityId);
+          if (bound) {
+            // Source-bound, explicit-value read: a stale/foreign answer is rejected by the
+            // target, and an absent protobuf `value` (inherited default false) is "unknown".
+            try {
+              // May be a getEntityInfo answer or a cached entityChanged push (bare payload).
+              state = explicitEntityStateValue(await rustPlus.getEntityInfo(entity.entityId, bound.target));
+            } catch (err) {
+              if (err instanceof RaidStaleError) throw err;
+              state = null;
+            }
+          } else {
+            state = await getSwitchState(rustPlus, entity.entityId);
+          }
           switchStateCache?.set(entity.entityId, state);
         }
+        bound?.guard();
         if (state !== condition.switchValue) return false;
         break;
       }
@@ -140,10 +186,10 @@ async function conditionsMet(
         if (!allOffline) return false;
         break;
       case "time_is_day":
-        if (!isDay) return false;
+        if (!isDayKnown || !isDay) return false;
         break;
       case "time_is_night":
-        if (isDay) return false;
+        if (!isDayKnown || isDay) return false;
         break;
       case "team_near_point":
         if (!(await evaluateProximityCondition(db, serverId, condition, context, "team_near_point"))) {
@@ -163,12 +209,17 @@ async function conditionsMet(
           .where(eq(rustEntities.id, condition.entityId))
           .limit(1);
         if (!entity) return false;
+        if (bound && entity.serverId !== serverId) return false;
         try {
-          const info = await rustPlus.getEntityInfo(entity.entityId);
+          const info = bound
+            ? await rustPlus.getEntityInfo(entity.entityId, bound.target)
+            : await rustPlus.getEntityInfo(entity.entityId);
+          bound?.guard();
           const parsed = parseStorageEntityInfo(info);
           if (!parsed.upkeep) return false;
           if (parsed.upkeep.secondsRemaining / 3600 > condition.upkeepHours) return false;
-        } catch {
+        } catch (err) {
+          if (bound && err instanceof RaidStaleError) throw err;
           return false;
         }
         break;
@@ -176,18 +227,37 @@ async function conditionsMet(
     }
   }
 
+  bound?.guard();
   return true;
 }
 
-async function runActions(
+/** Thrown by a {@link BoundExecution} guard when the source connection or evidence went stale. */
+export class RaidStaleError extends Error {
+  constructor(reason = "Raid evidence is stale") {
+    super(reason);
+    this.name = "RaidStaleError";
+  }
+}
+
+export async function runActions(
   db: Database,
   rustPlus: RustPlusManager,
   notifications: NotificationService,
   serverId: string,
   actions: AutomationAction[],
+  bound?: BoundExecution,
 ): Promise<void> {
   for (const action of actions) {
+    // Outside the try: a stale bound run must stop the whole sequence, not skip one action.
+    bound?.guard();
     try {
+      if (bound) {
+        const unsafe = raidUnsafeActionReason(action);
+        if (unsafe) {
+          console.error("[Automation] Skipped action not allowed on a bound rule:", action.type, unsafe);
+          continue;
+        }
+      }
       switch (action.type) {
         case "set_switch":
         case "toggle_switch": {
@@ -198,12 +268,15 @@ async function runActions(
             .where(eq(rustEntities.id, action.entityId))
             .limit(1);
           if (!entity || entity.entityType !== "smart_switch") break;
+          if (bound && entity.serverId !== serverId) break;
           let value = action.switchValue ?? true;
           if (action.type === "toggle_switch") {
             const current = await getSwitchState(rustPlus, entity.entityId);
             value = current === null ? true : !current;
           }
-          await rustPlus.toggleSwitch(entity.entityId, value);
+          bound?.guard();
+          if (bound) await rustPlus.toggleSwitch(entity.entityId, value, bound.target);
+          else await rustPlus.toggleSwitch(entity.entityId, value);
           break;
         }
         case "toggle_switch_group": {
@@ -215,10 +288,19 @@ async function runActions(
             .where(eq(switchGroupMembers.groupId, action.groupId));
           for (const { entity } of members) {
             try {
+              if (bound) {
+                // Explicit value only (enforced above): no unbound state read. A member from
+                // another server (stale group) is skipped, never sent.
+                bound.guard();
+                if (entity.serverId !== serverId || entity.entityType !== "smart_switch") continue;
+                await rustPlus.toggleSwitch(entity.entityId, action.switchValue as boolean, bound.target);
+                continue;
+              }
               const current = await getSwitchState(rustPlus, entity.entityId);
               const value = action.switchValue ?? (current === null ? true : !current);
               await rustPlus.toggleSwitch(entity.entityId, value);
             } catch (err) {
+              if (bound && err instanceof RaidStaleError) throw err;
               console.error("[Automation] Switch group member failed:", entity.entityId, err);
             }
           }
@@ -226,12 +308,20 @@ async function runActions(
         }
         case "send_team_chat": {
           if (!action.message?.trim()) break;
-          await sendTeamChatIfUnmuted(db, rustPlus, serverId, action.message.trim());
+          bound?.guard();
+          if (bound) {
+            await sendTeamChatIfUnmuted(db, rustPlus, serverId, action.message.trim(), false, bound.target);
+          } else {
+            await sendTeamChatIfUnmuted(db, rustPlus, serverId, action.message.trim());
+          }
           break;
         }
         case "send_discord": {
           if (!action.message?.trim()) break;
           const channel = await resolveDefaultGuildChannelId(db, "default");
+          // The lookup awaited: a bound run may have gone stale meanwhile, and a Discord post
+          // cannot be recalled, so re-check immediately before sending.
+          bound?.guard();
           if (!channel) break;
           await notifications.discord({
             channelId: channel,
@@ -244,6 +334,7 @@ async function runActions(
         }
       }
     } catch (err) {
+      if (bound && err instanceof RaidStaleError) throw err;
       console.error("[Automation] Action failed:", action?.type, err);
     }
   }
@@ -275,6 +366,8 @@ export async function dispatchAutomationEvent(
   eventType: AutomationTrigger["type"],
   context: { entityId?: string; upkeepHours?: number },
 ): Promise<void> {
+  // Raid-direction rules run only through the source-bound raid runtime, never this generic path.
+  if (eventType === "raid_direction") return;
   const rules = await listAutomationRules(db, serverId);
   const matching = rules.filter((r) => r.enabled && r.trigger?.type === eventType);
   const switchStateCache = new Map<number, boolean | null>();

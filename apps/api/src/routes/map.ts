@@ -4,18 +4,20 @@ import type { RustPlusManager } from "@rusttools/rustplus-client";
 import multipart from "@fastify/multipart";
 import { buildMapTransform } from "@rusttools/shared";
 import { requireCapability } from "../lib/auth.js";
-import { parseTeamRoster, resolveWorldSize, getActiveServer } from "../lib/rust-data.js";
+import { parseTeamRoster, resolveWorldSizeForServer, getActiveServer } from "../lib/rust-data.js";
+import type { SensorActivitySource } from "../lib/raid-direction.js";
 import { sendAndPublishTeamChat } from "../lib/team-chat-outbound.js";
 import { applyTeamTrackingWithSettings } from "../lib/team-tracker.js";
 import { parseMonuments } from "../lib/map-markers.js";
 import { registerServerRoutes as registerServerCoreRoutes } from "./servers.js";
 import { registerMapOverlayRoutes } from "./map-overlays.js";
+import { registerMapSensorRoutes } from "./map-sensors.js";
 import { registerProcgenMapRoutes } from "./procgen-map.js";
 import { registerTeamBoardRoutes } from "./team-board.js";
 
 export async function registerServerRoutes(
   app: FastifyInstance,
-  deps: { db: Database; rustPlus: RustPlusManager },
+  deps: { db: Database; rustPlus: RustPlusManager; sensorActivity: SensorActivitySource },
 ): Promise<void> {
   await app.register(multipart, {
     limits: { fileSize: 256 * 1024 * 1024 },
@@ -23,6 +25,7 @@ export async function registerServerRoutes(
 
   await registerServerCoreRoutes(app, deps);
   await registerMapOverlayRoutes(app, deps);
+  await registerMapSensorRoutes(app, deps);
   await registerProcgenMapRoutes(app, deps);
   await registerTeamBoardRoutes(app, deps);
 
@@ -52,15 +55,31 @@ export async function registerServerRoutes(
 
     const { includeImage } = request.query as { includeImage?: string };
     const wantImage = includeImage === "1" || includeImage === "true";
+    // Capture the target before any read so a switch during the read cannot label
+    // server A's map with server B's identity (or team state).
+    const epoch = deps.rustPlus.getConnectionEpoch();
+    const activeServerId = deps.rustPlus.getStatus().activeServerId;
+    const targetChanged = (): boolean =>
+      deps.rustPlus.getConnectionEpoch() !== epoch ||
+      deps.rustPlus.getStatus().activeServerId !== activeServerId;
 
     try {
       const map = await deps.rustPlus.getMap();
-      const worldSize = await resolveWorldSize(deps.rustPlus, deps.db);
+      const worldSize = await resolveWorldSizeForServer(deps.rustPlus, deps.db, activeServerId);
       const team = await deps.rustPlus.getTeamInfo();
+      if (targetChanged()) {
+        return reply
+          .status(409)
+          .send({ error: "Active server changed while loading the map" });
+      }
       const transform = buildMapTransform(map, { mapSize: worldSize });
       const parsed = parseTeamRoster(team, worldSize);
-      const activeServerId = deps.rustPlus.getStatus().activeServerId;
       const tracked = await applyTeamTrackingWithSettings(deps.db, activeServerId, parsed, worldSize);
+      if (targetChanged()) {
+        return reply
+          .status(409)
+          .send({ error: "Active server changed while loading the map" });
+      }
       return {
         map: {
           width: map.width,
@@ -70,6 +89,7 @@ export async function registerServerRoutes(
         transform,
         team: tracked.team.members,
         monuments: parseMonuments(map),
+        serverId: activeServerId,
       };
     } catch (err) {
       return reply.status(503).send({

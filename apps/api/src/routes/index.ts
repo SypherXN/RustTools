@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import type { Database } from "@rusttools/db";
 import type { RustPlusManager } from "@rusttools/rustplus-client";
 import type { WsHub } from "../services/ws-hub.js";
+import type { SensorActivitySource } from "../lib/raid-direction.js";
 import { registerAuthRoutes } from "./auth.js";
 import { registerAuditRoutes } from "./audit.js";
 import { registerDeviceRoutes } from "./devices.js";
@@ -15,7 +16,12 @@ import { getActiveFcmCredentialStatus } from "../lib/fcm-credentials.js";
 
 export async function registerRoutes(
   app: FastifyInstance,
-  deps: { db: Database; rustPlus: RustPlusManager; wsHub: WsHub },
+  deps: {
+    db: Database;
+    rustPlus: RustPlusManager;
+    wsHub: WsHub;
+    sensorActivity: SensorActivitySource;
+  },
 ): Promise<void> {
   app.get("/health", { config: { rateLimit: false } }, async () => {
     const rustStatus = deps.rustPlus.getStatus();

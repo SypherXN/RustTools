@@ -19,6 +19,7 @@ import { handleFcmNotification } from "./services/fcm-handler.js";
 import { migrateLegacyFcmConfigIfNeeded, connectActiveFcmListener } from "./lib/fcm-credentials.js";
 import { startFcmExpiryCleanup } from "./services/fcm-expiry-cleanup.js";
 import { startPhase2Listeners } from "./services/phase2-listeners.js";
+import { RaidDirectionService } from "./lib/raid-direction.js";
 import { startInformationEmbedUpdater } from "./services/information-embed-updater.js";
 import { startDataRetention } from "./services/data-retention.js";
 import { reconnectStoredServers } from "./services/rustplus-bootstrap.js";
@@ -64,6 +65,10 @@ async function main() {
   const rustPlus = new RustPlusManager({
     notificationService: notifications,
   });
+
+  // Created before routes so the map sensor activity endpoint can read the same session
+  // the phase-2 listeners feed; no second subscriber or history store exists.
+  const raidDirection = new RaidDirectionService(db, rustPlus, notifications);
 
   const app = Fastify({
     logger: { level: env.isDev ? "info" : "warn" },
@@ -167,11 +172,11 @@ async function main() {
     }
   });
 
-  await registerRoutes(app, { db, rustPlus, wsHub });
+  await registerRoutes(app, { db, rustPlus, wsHub, sensorActivity: raidDirection });
 
   rustPlus.startConnectionWatchdog();
 
-  startPhase2Listeners(db, rustPlus, notifications);
+  startPhase2Listeners(db, rustPlus, notifications, raidDirection);
   startInformationEmbedUpdater(db, rustPlus);
   startDataRetention(db);
   startFcmExpiryCleanup(db, rustPlus);

@@ -8,7 +8,14 @@ import {
   updateActiveNotificationSettings,
 } from "../lib/server-notification-settings.js";
 import type { RustPlusManager } from "@rusttools/rustplus-client";
-import type { AutomationRuleInput, AutomationRuleTemplateInput } from "@rusttools/shared";
+import type {
+  AutomationAction,
+  AutomationCondition,
+  AutomationRuleInput,
+  AutomationRuleTemplateInput,
+  AutomationTrigger,
+} from "@rusttools/shared";
+import { runRuleWriteExclusive, validateRaidRuleWrite } from "../lib/raid-direction-rules.js";
 import { logAudit } from "../lib/audit.js";
 import { requireCapability } from "../lib/auth.js";
 import { parseRule } from "../lib/automation-engine.js";
@@ -434,17 +441,31 @@ export async function registerAutomationRoutes(
     const now = new Date();
     const id = generateId();
 
-    await deps.db.insert(automationRules).values({
-      id,
-      serverId,
-      name: body.name.trim(),
-      enabled: body.enabled ?? true,
-      triggerJson: JSON.stringify(body.trigger),
-      conditionsJson: JSON.stringify(body.conditions ?? []),
-      actionsJson: JSON.stringify(body.actions),
-      createdAt: now,
-      updatedAt: now,
+    // Validate and write under one lock so concurrent raid rules cannot both pass the
+    // "no repeated alarm/label among enabled sides" check.
+    const outcome = await runRuleWriteExclusive(async () => {
+      const checked = await validateRaidRuleWrite(deps.db, serverId, {
+        enabled: body.enabled ?? true,
+        trigger: body.trigger,
+        conditions: body.conditions ?? [],
+        actions: body.actions,
+      });
+      if (!checked.ok) return checked;
+
+      await deps.db.insert(automationRules).values({
+        id,
+        serverId,
+        name: body.name.trim(),
+        enabled: body.enabled ?? true,
+        triggerJson: JSON.stringify(checked.trigger),
+        conditionsJson: JSON.stringify(body.conditions ?? []),
+        actionsJson: JSON.stringify(body.actions),
+        createdAt: now,
+        updatedAt: now,
+      });
+      return checked;
     });
+    if (!outcome.ok) return reply.status(400).send({ error: outcome.error });
 
     return { ok: true, id };
   });
@@ -463,17 +484,56 @@ export async function registerAutomationRoutes(
       .limit(1);
     if (!row) return reply.status(404).send({ error: "Rule not found" });
 
-    await deps.db
-      .update(automationRules)
-      .set({
-        name: body.name ?? row.name,
-        enabled: body.enabled ?? row.enabled,
-        triggerJson: body.trigger ? JSON.stringify(body.trigger) : row.triggerJson,
-        conditionsJson: body.conditions ? JSON.stringify(body.conditions) : row.conditionsJson,
-        actionsJson: body.actions ? JSON.stringify(body.actions) : row.actionsJson,
-        updatedAt: new Date(),
-      })
-      .where(eq(automationRules.id, ruleId));
+    const outcome = await runRuleWriteExclusive(async () => {
+      // Re-read inside the lock: a concurrent write may have changed this row or its siblings.
+      const [current] = await deps.db
+        .select()
+        .from(automationRules)
+        .where(eq(automationRules.id, ruleId))
+        .limit(1);
+      if (!current) return { ok: false as const, error: "Rule not found", status: 404 };
+
+      // Validate the rule as it will be stored (patch merged over the stored row), so enabling
+      // an existing raid rule or editing only its conditions is checked too.
+      let storedTrigger: AutomationTrigger | undefined;
+      let storedConditions: AutomationCondition[] = [];
+      let storedActions: AutomationAction[] = [];
+      try {
+        storedTrigger = JSON.parse(current.triggerJson) as AutomationTrigger;
+        storedConditions = JSON.parse(current.conditionsJson) as AutomationCondition[];
+        storedActions = JSON.parse(current.actionsJson) as AutomationAction[];
+      } catch {
+        // An unparseable stored part only matters if the patch does not replace it.
+      }
+      const nextTrigger = body.trigger ?? storedTrigger;
+      const nextEnabled = body.enabled ?? current.enabled;
+      let triggerJson = body.trigger ? JSON.stringify(body.trigger) : current.triggerJson;
+      if (nextTrigger) {
+        const checked = await validateRaidRuleWrite(deps.db, current.serverId, {
+          id: current.id,
+          enabled: nextEnabled,
+          trigger: nextTrigger,
+          conditions: body.conditions ?? storedConditions,
+          actions: body.actions ?? storedActions,
+        });
+        if (!checked.ok) return { ok: false as const, error: checked.error, status: 400 };
+        if (body.trigger) triggerJson = JSON.stringify(checked.trigger);
+      }
+
+      await deps.db
+        .update(automationRules)
+        .set({
+          name: body.name ?? current.name,
+          enabled: nextEnabled,
+          triggerJson,
+          conditionsJson: body.conditions ? JSON.stringify(body.conditions) : current.conditionsJson,
+          actionsJson: body.actions ? JSON.stringify(body.actions) : current.actionsJson,
+          updatedAt: new Date(),
+        })
+        .where(eq(automationRules.id, ruleId));
+      return { ok: true as const };
+    });
+    if (!outcome.ok) return reply.status(outcome.status).send({ error: outcome.error });
 
     return { ok: true };
   });

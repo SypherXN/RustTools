@@ -1,8 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { MapCoordinateTransform, MapDrawingPoint, MapDrawingStroke, MapPin } from "@rusttools/shared";
-import { worldToMapPixel } from "@rusttools/shared";
+import type { MapCoordinateTransform, MapDrawingPoint, MapDrawingStroke, MapPin, MapSensorMarker } from "@rusttools/shared";
+import { worldLengthToMapPixels, worldToMapPixel } from "@rusttools/shared";
+import { formatSensorRadius, mapSensorStyle, sensorEdgeStrokes } from "../lib/map-sensor-style";
+import { isSensorAlarmRecent, SENSOR_RECENT_BADGE } from "../lib/map-sensor-activity";
 
-export type MapAnnotateTool = "pen" | "pin";
+const NO_RECENT_LINKS: ReadonlySet<string> = new Set();
+const RECENT_COLOR = "#fde047";
+
+export type MapAnnotateTool = "pen" | "pin" | "sensor";
+
+/** Diamond (HBHF) or triangle (seismic) outline around a pixel center, so type is not color-only. */
+function sensorShapePoints(kind: MapSensorMarker["kind"], x: number, y: number): string {
+  if (kind === "hbhf") {
+    return `${x},${y - 10} ${x + 10},${y} ${x},${y + 10} ${x - 10},${y}`;
+  }
+  return `${x},${y - 10} ${x + 10},${y + 8} ${x - 10},${y + 8}`;
+}
 
 interface MapDrawingLayerProps {
   width: number;
@@ -28,6 +41,17 @@ interface MapDrawingLayerProps {
   basePickMode?: boolean;
   pendingBasePoint?: { x: number; y: number } | null;
   onBasePick?: (point: MapDrawingPoint) => void;
+  /** Sensors for this map's server only; drawn independently of the annotation toggle. */
+  sensors?: MapSensorMarker[];
+  /** Marker + alarm keys with a recent rise (see `markerAlarmKey`); matching sensors are possible sources. */
+  recentAlarmLinks?: ReadonlySet<string>;
+  selectedSensorId?: string | null;
+  onSelectSensor?: (sensor: MapSensorMarker) => void;
+  /** Sensor placement is allowed only when the sensor list matches the rendered map's server. */
+  canPlaceSensor?: boolean;
+  hasPendingSensor?: boolean;
+  pendingSensor?: { x: number; y: number } | null;
+  onPendingSensor?: (point: MapDrawingPoint) => void;
 }
 
 function pixelToWorld(
@@ -97,13 +121,25 @@ export function MapDrawingLayer({
   basePickMode = false,
   pendingBasePoint,
   onBasePick,
+  sensors = [],
+  recentAlarmLinks = NO_RECENT_LINKS,
+  selectedSensorId = null,
+  onSelectSensor,
+  canPlaceSensor = false,
+  hasPendingSensor = false,
+  pendingSensor,
+  onPendingSensor,
 }: MapDrawingLayerProps) {
   const svgRef = useRef<SVGSVGElement>(null);
   const [draft, setDraft] = useState<MapDrawingPoint[]>([]);
 
+  // The layer stays mounted for sensors alone; ordinary markup (drawings, pins, their pending
+  // marks and tools) must keep its old rule of rendering only while annotations are visible.
+  const ordinary = visible || basePickMode;
   const canInteract = editMode && canEdit;
-  const penActive = canInteract && tool === "pen" && !hasPendingDrawing;
-  const pinActive = canInteract && tool === "pin" && !hasPendingPin;
+  const penActive = ordinary && canInteract && tool === "pen" && !hasPendingDrawing;
+  const pinActive = ordinary && canInteract && tool === "pin" && !hasPendingPin;
+  const sensorActive = canInteract && canPlaceSensor && tool === "sensor" && !hasPendingSensor;
   const baseActive = basePickMode && !pendingBasePoint;
 
   useEffect(() => {
@@ -148,7 +184,7 @@ export function MapDrawingLayer({
 
   const handleMapClick = useCallback(
     (e: React.PointerEvent) => {
-      if (!pinActive && !baseActive) return;
+      if (!pinActive && !baseActive && !sensorActive) return;
       e.stopPropagation();
       const svg = svgRef.current;
       if (!svg) return;
@@ -157,27 +193,34 @@ export function MapDrawingLayer({
         onBasePick?.(point);
         return;
       }
+      if (sensorActive) {
+        onPendingSensor?.(point);
+        return;
+      }
       onPendingPin?.(point);
     },
-    [pinActive, baseActive, width, height, transform, onPendingPin, onBasePick],
+    [pinActive, baseActive, sensorActive, width, height, transform, onPendingPin, onBasePick, onPendingSensor],
   );
 
-  if (!visible && !basePickMode) return null;
+  const clickPlacing = pinActive || baseActive || sensorActive;
+  // Keep the surface mounted for sensors, a pending sensor mark, or an active sensor tool
+  // (placing the first sensor with annotations hidden and zero sensors saved).
+  if (!visible && !basePickMode && sensors.length === 0 && !pendingSensor && !sensorActive) return null;
 
   return (
     <div className="map-drawing-wrap">
       <svg
         ref={svgRef}
-        className={`map-drawing-layer${penActive || pinActive || baseActive ? " editable" : ""}`}
+        className={`map-drawing-layer${penActive || clickPlacing ? " editable" : ""}`}
         width={width}
         height={height}
         viewBox={`0 0 ${width} ${height}`}
-        onPointerDown={penActive ? handlePointerDown : pinActive || baseActive ? handleMapClick : undefined}
+        onPointerDown={penActive ? handlePointerDown : clickPlacing ? handleMapClick : undefined}
         onPointerMove={penActive ? handlePointerMove : undefined}
         onPointerUp={penActive ? finishStroke : undefined}
         onPointerLeave={penActive ? finishStroke : undefined}
       >
-        {drawings.map((stroke) => {
+        {ordinary && drawings.map((stroke) => {
           const pts = strokePointsToSvg(stroke.points, transform);
           const labelPoint = stroke.label ? labelAnchor(stroke.points) : null;
           const labelPixel = labelPoint ? worldToMapPixel(labelPoint.x, labelPoint.y, transform) : null;
@@ -191,9 +234,11 @@ export function MapDrawingLayer({
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 pointerEvents="stroke"
-                style={{ cursor: pinActive ? "crosshair" : "pointer" }}
+                style={{ cursor: penActive || clickPlacing ? "crosshair" : "pointer" }}
                 onPointerDown={(e) => {
-                  if (pinActive || penActive) return;
+                  // While a placement tool is active the event bubbles to the svg so a
+                  // pin, sensor or base can be placed on top of an existing drawing.
+                  if (penActive || clickPlacing) return;
                   e.stopPropagation();
                   onSelectDrawing?.(stroke);
                 }}
@@ -215,7 +260,7 @@ export function MapDrawingLayer({
             </g>
           );
         })}
-        {draft.length > 1 && (
+        {ordinary && draft.length > 1 && (
           <polyline
             points={strokePointsToSvg(draft, transform)}
             fill="none"
@@ -225,7 +270,7 @@ export function MapDrawingLayer({
             pointerEvents="none"
           />
         )}
-        {pendingDrawing && (
+        {ordinary && pendingDrawing && (
           <polyline
             points={strokePointsToSvg(pendingDrawing.points, transform)}
             fill="none"
@@ -236,7 +281,7 @@ export function MapDrawingLayer({
             pointerEvents="none"
           />
         )}
-        {pendingPin && (
+        {ordinary && pendingPin && (
           <g className="map-pin-marker map-pin-marker-pending" pointerEvents="none">
             {(() => {
               const { x, y } = worldToMapPixel(pendingPin.x, pendingPin.y, transform);
@@ -244,7 +289,20 @@ export function MapDrawingLayer({
             })()}
           </g>
         )}
-        {pendingBasePoint && (
+        {pendingSensor && (
+          <g className="map-sensor-pending" pointerEvents="none">
+            {(() => {
+              const { x, y } = worldToMapPixel(pendingSensor.x, pendingSensor.y, transform);
+              return (
+                <>
+                  <circle cx={x} cy={y} r={12} fill="none" stroke="#fff" strokeWidth={2} strokeDasharray="4 3" />
+                  <circle cx={x} cy={y} r={3} fill="#fff" />
+                </>
+              );
+            })()}
+          </g>
+        )}
+        {ordinary && pendingBasePoint && (
           <g className="map-automation-base-pending" pointerEvents="none">
             {(() => {
               const { x, y } = worldToMapPixel(pendingBasePoint.x, pendingBasePoint.y, transform);
@@ -257,7 +315,109 @@ export function MapDrawingLayer({
             })()}
           </g>
         )}
-        {(visible || basePickMode) &&
+        {sensors.map((sensor) => {
+          if (!Number.isFinite(sensor.radiusMeters) || sensor.radiusMeters <= 0) return null;
+          const style = mapSensorStyle(sensor.kind);
+          const { x, y } = worldToMapPixel(sensor.x, sensor.y, transform);
+          const ringPx = worldLengthToMapPixels(sensor.radiusMeters, transform);
+          const alarmRecent = isSensorAlarmRecent(sensor, recentAlarmLinks);
+          return (
+            <circle
+              key={`ring-${sensor.id}`}
+              className="map-sensor-range"
+              cx={x}
+              cy={y}
+              r={ringPx}
+              fill={style.color}
+              fillOpacity={alarmRecent ? 0.22 : 0.08}
+              stroke={style.color}
+              strokeWidth={2}
+              strokeDasharray={style.dashed ? "8 5" : undefined}
+              pointerEvents="none"
+            />
+          );
+        })}
+        {sensors.map((sensor) => {
+          const style = mapSensorStyle(sensor.kind);
+          const { x, y } = worldToMapPixel(sensor.x, sensor.y, transform);
+          const selected = selectedSensorId === sensor.id;
+          const alarmRecent = isSensorAlarmRecent(sensor, recentAlarmLinks);
+          return (
+            <g
+              key={sensor.id}
+              className={`map-sensor-marker${alarmRecent ? " map-sensor-alarm-recent" : ""}`}
+              role="button"
+              aria-label={`${style.label}: ${sensor.label}, ${formatSensorRadius(sensor.radiusMeters)}${alarmRecent ? ", linked alarm triggered recently, possible source" : ""}`}
+              onPointerDown={(e) => {
+                if (penActive || clickPlacing) return;
+                e.stopPropagation();
+                onSelectSensor?.(sensor);
+              }}
+              style={{ cursor: penActive || clickPlacing ? "crosshair" : "pointer", pointerEvents: "auto" }}
+            >
+              {alarmRecent && (
+                <polygon
+                  points={sensorShapePoints(sensor.kind, x, y)}
+                  fill="none"
+                  stroke={RECENT_COLOR}
+                  strokeWidth={7}
+                  strokeLinejoin="round"
+                />
+              )}
+              <polygon
+                points={sensorShapePoints(sensor.kind, x, y)}
+                fill={style.color}
+                stroke="#fff"
+                strokeWidth={selected ? 3 : 1.5}
+              />
+              <text
+                x={x + 14}
+                y={y + 4}
+                fontSize={11}
+                fill="#fff"
+                stroke="#0f1419"
+                strokeWidth={3}
+                paintOrder="stroke"
+                pointerEvents="none"
+              >
+                {`${alarmRecent ? "⚠ " : ""}${style.glyph} ${sensor.kind === "hbhf" ? "HBHF" : "Seismic"} · ${sensor.label} · ${formatSensorRadius(sensor.radiusMeters)}${alarmRecent ? ` · ${SENSOR_RECENT_BADGE}` : ""}`}
+              </text>
+            </g>
+          );
+        })}
+        {sensors.map((sensor) => {
+          // Accurate-radius edge drawn above the marker glyph: a small range (e.g. 10 m at
+          // 0.25 px/m is 2.5 px) would otherwise sit entirely behind the 10 px glyph.
+          if (!Number.isFinite(sensor.radiusMeters) || sensor.radiusMeters <= 0) return null;
+          const style = mapSensorStyle(sensor.kind);
+          const { x, y } = worldToMapPixel(sensor.x, sensor.y, transform);
+          const ringPx = worldLengthToMapPixels(sensor.radiusMeters, transform);
+          const edge = sensorEdgeStrokes(ringPx);
+          const alarmRecent = isSensorAlarmRecent(sensor, recentAlarmLinks);
+          return (
+            <g key={`edge-${sensor.id}`} className="map-sensor-range-edge" pointerEvents="none">
+              <circle
+                cx={x}
+                cy={y}
+                r={ringPx}
+                fill="none"
+                stroke={alarmRecent ? RECENT_COLOR : "#0f1419"}
+                strokeWidth={edge.halo}
+                opacity={alarmRecent ? 1 : 0.85}
+              />
+              <circle
+                cx={x}
+                cy={y}
+                r={ringPx}
+                fill="none"
+                stroke="#fff"
+                strokeWidth={edge.core}
+                strokeDasharray={style.dashed && ringPx >= 12 ? "4 3" : undefined}
+              />
+            </g>
+          );
+        })}
+        {ordinary &&
           pins.map((pin) => {
           const { x, y } = worldToMapPixel(pin.x, pin.y, transform);
           return (
@@ -265,11 +425,11 @@ export function MapDrawingLayer({
               key={pin.id}
               className="map-pin-marker"
               onPointerDown={(e) => {
-                if (pinActive || baseActive) return;
+                if (clickPlacing) return;
                 e.stopPropagation();
                 onSelectPin?.(pin);
               }}
-              style={{ cursor: pinActive || baseActive ? "crosshair" : "pointer", pointerEvents: "auto" }}
+              style={{ cursor: clickPlacing ? "crosshair" : "pointer", pointerEvents: "auto" }}
             >
               <circle cx={x} cy={y} r={8} fill="#eab308" stroke="#fff" strokeWidth={2} />
               <text x={x + 10} y={y + 4} fontSize={11} fill="#fff" pointerEvents="none">

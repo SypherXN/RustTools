@@ -11,8 +11,25 @@ import type {
   TeamMemberFilter,
   TeamProximityCheck,
 } from "@rusttools/shared";
-import { activeAllAwayFromBaseCondition, formatProximityRadiusMeters, proximityRadiusPatch, resolveProximityRadiusMeters } from "@rusttools/shared";
+import {
+  activeAllAwayFromBaseCondition,
+  formatProximityRadiusMeters,
+  normalizeRaidDirectionTrigger,
+  proximityRadiusPatch,
+  RAID_CLASSIFICATION_MS,
+  RAID_COOLDOWN_DEFAULT_SECONDS,
+  RAID_COOLDOWN_MAX_SECONDS,
+  RAID_COOLDOWN_MIN_SECONDS,
+  RAID_SIDE_MAX_LENGTH,
+  RAID_WINDOW_DEFAULT_SECONDS,
+  RAID_WINDOW_MAX_SECONDS,
+  RAID_WINDOW_MIN_SECONDS,
+  raidUnsafeActionReason,
+  resolveProximityRadiusMeters,
+} from "@rusttools/shared";
 import { apiFetch } from "../lib/api";
+import { useWebSocket } from "../hooks/WebSocketProvider";
+import { useRustPlusStatus } from "../hooks/useRustPlusStatus";
 import { invalidateApiCache } from "../lib/api-cache";
 import { DeviceMemberPicker } from "../components/DeviceMemberPicker";
 import { DiscordRolePicker } from "../components/DiscordRolePicker";
@@ -106,6 +123,7 @@ const TRIGGER_LABELS: Record<AutomationTrigger["type"], string> = {
   team_online_change: "Teammate came online",
   team_all_offline_change: "Whole team went offline",
   team_presence_change: "Team base presence changes",
+  raid_direction: "Raid direction detected",
   time_of_day: "Time of day",
   schedule_window: "Schedule window",
   interval: "On a schedule",
@@ -153,8 +171,44 @@ const AUTO_MODES: Array<{ value: SwitchAutoMode; label: string }> = [
   { value: "proximity", label: "On when teammate nearby" },
 ];
 
+const RAID_WINDOW_DEFAULT = RAID_WINDOW_DEFAULT_SECONDS;
+const RAID_COOLDOWN_DEFAULT = RAID_COOLDOWN_DEFAULT_SECONDS;
+
 function deviceLabel(device: Device): string {
   return device.displayName ?? device.name;
+}
+
+/** Returns what is still missing before a raid-direction trigger can be saved, or null when it is complete. */
+function raidTriggerIssue(trigger: AutomationTrigger): string | null {
+  if (trigger.type !== "raid_direction") return null;
+  const result = normalizeRaidDirectionTrigger(trigger);
+  return result.ok ? null : result.error;
+}
+
+/** First action a raid rule cannot safely run, or null. Only applies to raid triggers. */
+function raidActionIssue(trigger: AutomationTrigger, actions: AutomationAction[]): string | null {
+  if (trigger.type !== "raid_direction") return null;
+  for (const action of actions) {
+    const reason = raidUnsafeActionReason(action);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+function triggerSummary(trigger: AutomationTrigger): string {
+  if (trigger.type === "raid_direction") {
+    if (trigger.raidMatch === "multiple") return "Raid from multiple sides";
+    const side = (trigger.raidSide ?? "").trim();
+    return side ? `Raid from ${side} side` : TRIGGER_LABELS.raid_direction;
+  }
+  return TRIGGER_LABELS[trigger.type];
+}
+
+function clampInteger(raw: string, min: number, max: number): number | undefined {
+  if (raw.trim() === "") return undefined;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return undefined;
+  return Math.min(max, Math.max(min, Math.round(value)));
 }
 
 function defaultTrigger(type: AutomationTrigger["type"]): AutomationTrigger {
@@ -175,6 +229,14 @@ function defaultTrigger(type: AutomationTrigger["type"]): AutomationTrigger {
       };
     case "tc_upkeep_low":
       return { type, upkeepHours: 24 };
+    case "raid_direction":
+      return {
+        type,
+        raidMatch: "side",
+        raidSide: "",
+        raidWindowSeconds: RAID_WINDOW_DEFAULT,
+        raidCooldownSeconds: RAID_COOLDOWN_DEFAULT,
+      };
     case "team_presence_change":
       return {
         type,
@@ -234,7 +296,7 @@ function summarizeRuleParts(
   const actionText =
     actions.length > 0 ? actions.map((a) => ACTION_LABELS[a.type]).join(", ") : "No action";
   const condText = conditions.length > 0 ? ` · ${conditions.length} condition(s)` : "";
-  return `${TRIGGER_LABELS[trigger.type]}${condText} → ${actionText}`;
+  return `${triggerSummary(trigger)}${condText} → ${actionText}`;
 }
 
 function summarizeRule(rule: AutomationRuleRecord): string {
@@ -246,12 +308,16 @@ function ActionFields({
   onChange,
   switches,
   groups,
+  raid = false,
 }: {
   action: AutomationAction;
   onChange: (next: AutomationAction) => void;
   switches: Device[];
   groups: SwitchGroup[];
+  /** Raid rules cannot toggle from live state; they need an explicit on/off. */
+  raid?: boolean;
 }) {
+  const raidReason = raid ? raidUnsafeActionReason(action) : null;
   return (
     <>
       <label>
@@ -260,13 +326,40 @@ function ActionFields({
           value={action.type}
           onChange={(e) => onChange(defaultAction(e.target.value as AutomationAction["type"]))}
         >
-          {(Object.keys(ACTION_LABELS) as AutomationAction["type"][]).map((type) => (
-            <option key={type} value={type}>
-              {ACTION_LABELS[type]}
-            </option>
-          ))}
+          {(Object.keys(ACTION_LABELS) as AutomationAction["type"][])
+            // Raid rules can't use Toggle switch; keep it listed only while an existing action still uses it.
+            .filter((type) => !(raid && type === "toggle_switch" && action.type !== "toggle_switch"))
+            .map((type) => (
+              <option key={type} value={type}>
+                {ACTION_LABELS[type]}
+              </option>
+            ))}
         </select>
       </label>
+
+      {raidReason && (
+        <div className="alert alert-error" role="alert">
+          <p>{raidReason}.</p>
+          {action.type === "toggle_switch" && (
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => onChange({ type: "set_switch", entityId: action.entityId, switchValue: true })}
+              >
+                Use Set switch: On
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => onChange({ type: "set_switch", entityId: action.entityId, switchValue: false })}
+              >
+                Use Set switch: Off
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {(action.type === "set_switch" || action.type === "toggle_switch") && (
         <label>
@@ -317,16 +410,32 @@ function ActionFields({
           <label>
             Set switches
             <select
-              value={action.switchValue === false ? "off" : action.switchValue === true ? "on" : "toggle"}
+              value={
+                action.switchValue === false
+                  ? "off"
+                  : action.switchValue === true
+                    ? "on"
+                    : raid
+                      ? "unset"
+                      : "toggle"
+              }
               onChange={(e) => {
                 const mode = e.target.value;
                 onChange({
                   ...action,
-                  switchValue: mode === "toggle" ? undefined : mode === "on",
+                  switchValue: mode === "toggle" || mode === "unset" ? undefined : mode === "on",
                 });
               }}
             >
-              <option value="toggle">Toggle each switch</option>
+              {raid ? (
+                action.switchValue === undefined && (
+                  <option value="unset" disabled>
+                    Choose On or Off…
+                  </option>
+                )
+              ) : (
+                <option value="toggle">Toggle each switch</option>
+              )}
               <option value="on">On</option>
               <option value="off">Off</option>
             </select>
@@ -364,6 +473,165 @@ function ActionFields({
           )}
         </>
       )}
+    </>
+  );
+}
+
+function RaidAlarmSelect({
+  label,
+  value,
+  otherValue,
+  alarms,
+  onChange,
+}: {
+  label: string;
+  value?: string;
+  otherValue?: string;
+  alarms: Device[];
+  onChange: (next: string | undefined) => void;
+}) {
+  const missing = Boolean(value) && !alarms.some((a) => a.id === value);
+  return (
+    <label>
+      {label}
+      <select value={value ?? ""} onChange={(e) => onChange(e.target.value || undefined)}>
+        <option value="">Select alarm…</option>
+        {missing && <option value={value}>Unavailable alarm (not on this server)</option>}
+        {alarms.map((alarm) => (
+          <option key={alarm.id} value={alarm.id} disabled={alarm.id === otherValue}>
+            {deviceLabel(alarm)}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function RaidDirectionFields({
+  trigger,
+  alarms,
+  onChange,
+}: {
+  trigger: AutomationTrigger;
+  alarms: Device[];
+  onChange: (next: AutomationTrigger) => void;
+}) {
+  const match = trigger.raidMatch === "multiple" ? "multiple" : "side";
+  const issue = raidTriggerIssue(trigger);
+
+  return (
+    <>
+      <label>
+        Respond when the raid comes from
+        <select
+          value={match}
+          onChange={(e) =>
+            onChange(
+              e.target.value === "multiple"
+                ? {
+                    type: "raid_direction",
+                    raidMatch: "multiple",
+                    raidCooldownSeconds: trigger.raidCooldownSeconds ?? RAID_COOLDOWN_DEFAULT,
+                  }
+                : {
+                    ...defaultTrigger("raid_direction"),
+                    raidCooldownSeconds: trigger.raidCooldownSeconds ?? RAID_COOLDOWN_DEFAULT,
+                  },
+            )
+          }
+        >
+          <option value="side">One specific side</option>
+          <option value="multiple">More than one side</option>
+        </select>
+      </label>
+
+      {match === "side" && (
+        <>
+          <label>
+            Side name
+            <input
+              value={trigger.raidSide ?? ""}
+              maxLength={RAID_SIDE_MAX_LENGTH}
+              placeholder="e.g. North"
+              onChange={(e) => onChange({ ...trigger, raidSide: e.target.value })}
+            />
+          </label>
+          <RaidAlarmSelect
+            label="Outer alarm"
+            value={trigger.raidOuterAlarmId}
+            otherValue={trigger.raidInnerAlarmId}
+            alarms={alarms}
+            onChange={(raidOuterAlarmId) => onChange({ ...trigger, raidOuterAlarmId })}
+          />
+          <RaidAlarmSelect
+            label="Inner alarm"
+            value={trigger.raidInnerAlarmId}
+            otherValue={trigger.raidOuterAlarmId}
+            alarms={alarms}
+            onChange={(raidInnerAlarmId) => onChange({ ...trigger, raidInnerAlarmId })}
+          />
+          {alarms.length === 0 && (
+            <p className="muted device-card-hint">
+              No Smart Alarms are paired on this server yet. Pair two alarms for this side, then pick them here.
+            </p>
+          )}
+          <label>
+            Match window (seconds)
+            <input
+              type="number"
+              min={RAID_WINDOW_MIN_SECONDS}
+              max={RAID_WINDOW_MAX_SECONDS}
+              step={1}
+              value={trigger.raidWindowSeconds ?? ""}
+              placeholder={String(RAID_WINDOW_DEFAULT)}
+              onChange={(e) =>
+                onChange({
+                  ...trigger,
+                  raidWindowSeconds: clampInteger(e.target.value, RAID_WINDOW_MIN_SECONDS, RAID_WINDOW_MAX_SECONDS),
+                })
+              }
+            />
+            <span className="muted device-card-hint">
+              The outer alarm must go off (OFF→ON) first. The inner alarm must then go off (OFF→ON) within this
+              many seconds. {RAID_WINDOW_MIN_SECONDS}–{RAID_WINDOW_MAX_SECONDS}, default {RAID_WINDOW_DEFAULT}.
+            </span>
+          </label>
+        </>
+      )}
+
+      <label>
+        Cooldown (seconds)
+        <input
+          type="number"
+          min={RAID_COOLDOWN_MIN_SECONDS}
+          max={RAID_COOLDOWN_MAX_SECONDS}
+          step={1}
+          value={trigger.raidCooldownSeconds ?? ""}
+          placeholder={String(RAID_COOLDOWN_DEFAULT)}
+          onChange={(e) =>
+            onChange({
+              ...trigger,
+              raidCooldownSeconds: clampInteger(e.target.value, RAID_COOLDOWN_MIN_SECONDS, RAID_COOLDOWN_MAX_SECONDS),
+            })
+          }
+        />
+        <span className="muted device-card-hint">
+          Minimum time before this rule can run again. {RAID_COOLDOWN_MIN_SECONDS}–{RAID_COOLDOWN_MAX_SECONDS},
+          default {RAID_COOLDOWN_DEFAULT}.
+        </span>
+      </label>
+
+      <p className="muted device-card-hint">
+        {match === "side"
+          ? `When alarms on more than one side go off close together, the server waits a fixed ${RAID_CLASSIFICATION_MS / 1000} seconds before deciding, so it can tell whether the raid is single-sided or not. `
+          : `When alarms on more than one side go off close together, the server waits a fixed ${RAID_CLASSIFICATION_MS / 1000} seconds before deciding. If it finds several sides, only rules set to “More than one side” run; side-specific rules stay quiet. `}
+        Only one defended base is supported per server, and each alarm can belong to only one enabled side.
+      </p>
+      <p className="muted device-card-hint">
+        Experimental: this relies on how Rust+ reports Smart Alarm changes, which has not been verified on a live
+        server yet. Test it before relying on it for defense.
+      </p>
+      {issue && <p className="muted device-card-hint">Before saving: {issue}.</p>}
     </>
   );
 }
@@ -530,14 +798,32 @@ function AutomationRuleEditor({
   const switches = devices.filter((d) => d.entityType === "smart_switch");
   const alarms = devices.filter((d) => d.entityType === "smart_alarm");
   const storage = devices.filter((d) => d.entityType === "storage_monitor");
+  const raidIssue = raidTriggerIssue(trigger);
+  const raidActionProblem = raidActionIssue(trigger, actions);
+  const saveBlocked = raidIssue !== null || raidActionProblem !== null;
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  // Send the same canonical raid trigger the API will store (trimmed side, defaults filled in).
+  const raidResult = trigger.type === "raid_direction" ? normalizeRaidDirectionTrigger(trigger) : null;
+  const trimmedTrigger: AutomationTrigger = raidResult?.ok ? raidResult.trigger : trigger;
+
+  const run = async (task: () => Promise<void>, fallback: string) => {
+    setSaveError(null);
+    try {
+      await task();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : fallback);
+    }
+  };
 
   const save = async () => {
+    if (saveBlocked) return;
     setSaving(true);
     try {
       await onSave({
         name: name.trim() || "Untitled rule",
         enabled,
-        trigger,
+        trigger: trimmedTrigger,
         conditions,
         actions: actions.length > 0 ? actions : [defaultAction("send_team_chat")],
       });
@@ -552,7 +838,7 @@ function AutomationRuleEditor({
     try {
       await onSaveAsTemplate({
         name: templateName.trim(),
-        trigger,
+        trigger: trimmedTrigger,
         conditions,
         actions: actions.length > 0 ? actions : [defaultAction("send_team_chat")],
       });
@@ -732,6 +1018,10 @@ function AutomationRuleEditor({
         </label>
       )}
 
+      {trigger.type === "raid_direction" && (
+        <RaidDirectionFields trigger={trigger} alarms={alarms} onChange={setTrigger} />
+      )}
+
       {trigger.type === "team_presence_change" && (
         <ProximityFields
           memberFilter={trigger.memberFilter ?? "active"}
@@ -888,6 +1178,7 @@ function AutomationRuleEditor({
               action={action}
               switches={switches}
               groups={groups}
+              raid={trigger.type === "raid_direction"}
               onChange={(next) => {
                 const updated = [...actions];
                 updated[index] = next;
@@ -918,8 +1209,21 @@ function AutomationRuleEditor({
         {summarizeRuleParts(trigger, conditions, actions)}
       </p>
 
+      {raidActionProblem && (
+        <p className="muted device-card-hint">Before saving: fix the highlighted action. {raidActionProblem}.</p>
+      )}
+      {saveError && (
+        <div className="alert alert-error" role="alert">
+          {saveError}
+        </div>
+      )}
+
       <div className="btn-row">
-        <button type="button" disabled={saving} onClick={() => void save()}>
+        <button
+          type="button"
+          disabled={saving || saveBlocked}
+          onClick={() => void run(save, "Failed to save rule")}
+        >
           {saving ? "Saving…" : isCreate ? "Create rule" : "Save rule"}
         </button>
         {onSaveAsTemplate && !showTemplateSave && (
@@ -941,7 +1245,12 @@ function AutomationRuleEditor({
           </button>
         )}
         {onDelete && (
-          <button type="button" className="btn-secondary" disabled={saving} onClick={() => void onDelete()}>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={saving}
+            onClick={() => void run(onDelete, "Failed to delete rule")}
+          >
             Delete
           </button>
         )}
@@ -952,7 +1261,7 @@ function AutomationRuleEditor({
           className="automation-template-save"
           onSubmit={(e) => {
             e.preventDefault();
-            void saveTemplate();
+            void run(saveTemplate, "Failed to save template");
           }}
         >
           <label>
@@ -1035,6 +1344,29 @@ export function AutomationsPage() {
   useEffect(() => {
     void load();
   }, [epoch]);
+
+  // Latest raidDirection result. The API broadcasts it to every client tagged with its server id.
+  // Keep the newest one as received (the active server may not be resolved yet, or /health may be
+  // stale) and only render it while it matches the resolved active server.
+  const { health } = useRustPlusStatus();
+  const activeServerId = health?.rustplus.connected ? health.rustplus.activeServerId : null;
+  const [lastRaid, setLastRaid] = useState<{
+    serverId: string;
+    kind: "side" | "multiple";
+    sides: string[];
+    at: number;
+  } | null>(null);
+  const latestRaid = lastRaid && activeServerId && lastRaid.serverId === activeServerId ? lastRaid : null;
+
+  useWebSocket((event, payload) => {
+    if (event !== "raidDirection" || payload == null || typeof payload !== "object") return;
+    const p = payload as { serverId?: unknown; kind?: unknown; sides?: unknown; at?: unknown };
+    if (typeof p.serverId !== "string" || !p.serverId) return;
+    if ((p.kind !== "side" && p.kind !== "multiple") || !Array.isArray(p.sides)) return;
+    const sides = p.sides.filter((s): s is string => typeof s === "string");
+    if (sides.length === 0) return;
+    setLastRaid({ serverId: p.serverId, kind: p.kind, sides, at: typeof p.at === "number" ? p.at : Date.now() });
+  });
 
   const switches = devices.filter((d) => d.entityType === "smart_switch");
 
@@ -1192,6 +1524,27 @@ export function AutomationsPage() {
             <strong>Save as template</strong> on a rule to store a reusable configuration. Saved templates
             appear below — each has a <strong>Delete</strong> button to remove it from this server.
           </p>
+          {(latestRaid || rules.some((r) => r.trigger.type === "raid_direction")) && (
+            <div className="automation-base-card" aria-live="polite">
+              <h3>Latest raid direction</h3>
+              {latestRaid ? (
+                <p>
+                  <strong>
+                    {latestRaid.kind === "side"
+                      ? `${latestRaid.sides[0]} side`
+                      : `Multiple sides: ${latestRaid.sides.join(", ")}`}
+                  </strong>{" "}
+                  <span className="muted">at {new Date(latestRaid.at).toLocaleTimeString()}</span>
+                </p>
+              ) : (
+                <p className="muted">No raid detected since you opened this page.</p>
+              )}
+              <p className="muted device-card-hint">
+                Shows the result even if a rule's conditions or cooldown skipped its actions. Experimental and not
+                yet verified on a live server — don't rely on it as proof that an alert was delivered.
+              </p>
+            </div>
+          )}
           {canAdmin && automationBase && (
             <div className="automation-base-card">
               <div className="automation-base-card-header">

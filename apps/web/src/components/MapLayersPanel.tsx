@@ -1,5 +1,9 @@
-import type { MapDrawingStroke, MapPin, ResolvedAutomationBase } from "@rusttools/shared";
+import type { MapDrawingStroke, MapPin, MapSensorMarker, ResolvedAutomationBase } from "@rusttools/shared";
 import { formatProximityRadiusMeters } from "@rusttools/shared";
+import { formatSensorRadius, mapSensorStyle } from "../lib/map-sensor-style";
+import { isSensorAlarmRecent, SENSOR_ACTIVITY_WINDOW_MS } from "../lib/map-sensor-activity";
+
+const NO_RECENT_LINKS: ReadonlySet<string> = new Set();
 import type { MapLayers } from "./MapOverlay";
 import type { MapProcgenLayers } from "@rusttools/shared";
 
@@ -27,6 +31,13 @@ interface MapLayersPanelProps {
   canEditAutomationBase?: boolean;
   automationBaseRadiusMeters?: number;
   onAutomationBaseRadiusChange?: (meters: number) => void;
+  /** Sensors for the rendered map's server (empty until the list matches that map). */
+  sensors?: MapSensorMarker[];
+  recentAlarmLinks?: ReadonlySet<string>;
+  showSensors?: boolean;
+  onShowSensorsChange?: (value: boolean) => void;
+  onSelectSensor?: (sensorId: string) => void;
+  sensorStatus?: string | null;
 }
 
 function LayerCheckbox({
@@ -70,6 +81,12 @@ export function MapLayersPanel({
   canEditAutomationBase,
   automationBaseRadiusMeters = 150,
   onAutomationBaseRadiusChange,
+  sensors = [],
+  recentAlarmLinks = NO_RECENT_LINKS,
+  showSensors = true,
+  onShowSensorsChange,
+  onSelectSensor,
+  sensorStatus,
 }: MapLayersPanelProps) {
   return (
     <aside className="map-layers-panel card">
@@ -186,6 +203,54 @@ export function MapLayersPanel({
               </span>
             </label>
           )}
+          {onShowSensorsChange && (
+            <>
+              <LayerCheckbox
+                checked={showSensors}
+                onChange={() => onShowSensorsChange(!showSensors)}
+                label={`Sensor ranges (${sensors.length})`}
+              />
+              {sensorStatus && <p className="muted">{sensorStatus}</p>}
+              {showSensors && (
+                <p className="muted" role="status" aria-live="polite">
+                  {(() => {
+                    const n = sensors.filter((s) => isSensorAlarmRecent(s, recentAlarmLinks)).length;
+                    return n > 0
+                      ? `${n} sensor range${n === 1 ? "" : "s"} with a linked alarm that triggered in the last ${SENSOR_ACTIVITY_WINDOW_MS / 1000} s — possible sources only.`
+                      : null;
+                  })()}
+                </p>
+              )}
+              {showSensors && sensors.length > 0 && (
+                <div className="map-overlay-list">
+                  <h3>Sensors</h3>
+                  <ul>
+                    {sensors.map((sensor) => {
+                      const style = mapSensorStyle(sensor.kind);
+                      return (
+                        <li key={sensor.id}>
+                          <button
+                            type="button"
+                            className="map-overlay-list-item"
+                            onClick={() => onSelectSensor?.(sensor.id)}
+                          >
+                            <span aria-hidden="true" style={{ color: style.color }}>{style.glyph}</span>
+                            <strong>{sensor.label}</strong>
+                            <span className="muted">
+                              {style.label} · {formatSensorRadius(sensor.radiusMeters)}
+                            </span>
+                            {isSensorAlarmRecent(sensor, recentAlarmLinks) && (
+                              <strong>⚠ Recent alarm · possible source</strong>
+                            )}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+            </>
+          )}
           <LayerCheckbox
             checked={showTeamOverlays}
             onChange={() => onShowTeamOverlaysChange(!showTeamOverlays)}
@@ -261,12 +326,14 @@ export function MapLayersPanel({
         <li><span className="legend-swatch grid" /> Grid (150m cells)</li>
         <li><span className="legend-swatch automation-base" /> Server base zone</li>
         <li><span className="legend-swatch monument" style={{ background: "#eab308" }} /> Team pin</li>
+        <li><span aria-hidden="true" style={{ color: mapSensorStyle("hbhf").color }}>◆</span> HBHF range (solid ring)</li>
+        <li><span aria-hidden="true" style={{ color: mapSensorStyle("seismic").color }}>▲</span> Seismic range (dashed ring)</li>
       </ul>
 
       {canSwitch && (
         <p className="muted map-layers-hint">
-          Click <strong>Annotate</strong> on the map toolbar, choose <strong>Draw</strong> or{" "}
-          <strong>Pin</strong>, then click or drag on the map.
+          Click <strong>Annotate</strong> on the map toolbar, choose <strong>Draw</strong>,{" "}
+          <strong>Pin</strong> or <strong>Sensor</strong>, then click or drag on the map.
         </p>
       )}
     </aside>

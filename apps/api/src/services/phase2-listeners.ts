@@ -45,6 +45,7 @@ import {
   evaluateTimeOfDayAutomationRules,
 } from "../lib/automation-engine.js";
 import { restorePendingSwitchJobs } from "../lib/switch-scheduler.js";
+import type { RaidDirectionService } from "../lib/raid-direction.js";
 import { checkServerWipe } from "../lib/wipe-tracker.js";
 import { reconcileStaleEntities, onEntityRemoved, markEntityValidated } from "../lib/entity-lifecycle.js";
 
@@ -69,6 +70,7 @@ export function startPhase2Listeners(
   db: Database,
   rustPlus: RustPlusManager,
   notifications: NotificationService,
+  raidDirection: RaidDirectionService,
 ): void {
   const lastStorageJson = new Map<string, string>();
 
@@ -76,8 +78,19 @@ export function startPhase2Listeners(
     lastStorageJson.delete(entityDbId);
   });
 
+  rustPlus.eventBus.on("connectionLost", (event) => raidDirection.reset(event.serverId));
+  rustPlus.eventBus.on("connectionRestored", (event) => raidDirection.reset(event.serverId));
+  // Cold-start state for raid alarms comes from the manager's source-bound subscription answer.
+  rustPlus.eventBus.on("entityBaseline", (event) => raidDirection.handleEntityBaseline(event));
+
   rustPlus.eventBus.on("entityChanged", async (event) => {
     notifications.webSocket({ event: "entityChanged", payload: event });
+    try {
+      // Synchronous part reads the connection state at receipt; the rest runs off-thread.
+      raidDirection.handleEntityChanged(event);
+    } catch (err) {
+      console.error("[RaidDirection] entityChanged handling failed:", err);
+    }
 
     const [entity] = await db
       .select()
@@ -447,6 +460,7 @@ const lastAllOfflineByServer = new Map<string, boolean>();
         const info = await rustPlus.getServerInfo();
         const result = await checkServerWipe(db, rustPlus, activeServer.id, info);
         if (result.action === "wiped") {
+          raidDirection.reset(activeServer.id);
           lastStorageJson.clear();
           lastAllOfflineByServer.delete(activeServer.id);
         }

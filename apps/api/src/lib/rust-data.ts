@@ -59,19 +59,31 @@ export async function resolveWorldSize(
   db?: Database,
   fallback = 4000,
 ): Promise<number> {
-  if (db) {
-    const serverId = await getActiveServerId(db);
-    if (serverId) {
-      const [row] = await db
-        .select({ rustMapSize: rustServers.rustMapSize, mapWorldSize: rustServers.mapWorldSize })
-        .from(rustServers)
-        .where(eq(rustServers.id, serverId))
-        .limit(1);
-      const stored = row?.rustMapSize ?? row?.mapWorldSize;
-      if (stored != null && stored > 0) {
-        void rustPlus.getServerInfo().catch(() => {});
-        return stored;
-      }
+  const serverId = db ? await getActiveServerId(db) : null;
+  return resolveWorldSizeForServer(rustPlus, db, serverId, fallback);
+}
+
+/**
+ * Resolve world size for a specific source server. A caller that already bound
+ * its reads to a source (for example a captured manager connection) must pass
+ * it so a concurrent active-server change cannot mix in another server's size.
+ */
+export async function resolveWorldSizeForServer(
+  rustPlus: RustPlusManager,
+  db: Database | undefined,
+  serverId: string | null,
+  fallback = 4000,
+): Promise<number> {
+  if (db && serverId) {
+    const [row] = await db
+      .select({ rustMapSize: rustServers.rustMapSize, mapWorldSize: rustServers.mapWorldSize })
+      .from(rustServers)
+      .where(eq(rustServers.id, serverId))
+      .limit(1);
+    const stored = row?.rustMapSize ?? row?.mapWorldSize;
+    if (stored != null && stored > 0) {
+      void rustPlus.getServerInfo().catch(() => {});
+      return stored;
     }
   }
 

@@ -7,12 +7,19 @@ import type {
   MapDrawingStroke,
   MapOverlaysResponse,
   MapPin,
+  MapSensorListResponse,
+  MapSensorMarker,
 } from "@rusttools/shared";
 import { MAP_DRAWING_COLORS, formatProximityRadiusMeters, proximityRadiusPatch, resolveAutomationBaseCoords, resolveProximityRadiusMeters } from "@rusttools/shared";
 import { DEFAULT_PROCGEN_LAYERS, type MapProcgenLayers, type ProcgenMapStatus, type ProcgenPath, type ProcgenPrefabPoint } from "@rusttools/shared";
 import { MapAutomationBaseOverlay } from "../components/MapAutomationBaseOverlay";
 import { MapGridOverlay } from "../components/MapGridOverlay";
-import { MapDetailPanel, type MapSelection } from "../components/MapDetailPanel";
+import {
+  MapDetailPanel,
+  type MapSelection,
+  type NewSensorInput,
+  type SensorPatch,
+} from "../components/MapDetailPanel";
 import type { MapLayers, MapMonument, MapTeamMember } from "../components/MapOverlay";
 import { MapOverlay } from "../components/MapOverlay";
 import { MapLayersPanel } from "../components/MapLayersPanel";
@@ -28,6 +35,8 @@ import { useActiveServer } from "../hooks/useActiveServer";
 import { apiFetch } from "../lib/api";
 import { invalidateApiCache, peekApiCache } from "../lib/api-cache";
 import { LastUpdatedLine } from "../components/LastUpdatedLine";
+import { sensorLinkSignature } from "../lib/map-sensor-activity";
+import { useSensorActivity } from "../lib/use-sensor-activity";
 import { demoMapSize, demoMonuments, demoTeam, demoMapTransform, isDemoMode } from "../lib/demo";
 
 interface MapData {
@@ -35,6 +44,32 @@ interface MapData {
   transform: MapCoordinateTransform;
   team: MapTeamMember[];
   monuments: MapMonument[];
+  /** Server this map belongs to. Absent on old cached payloads; those cannot enable sensors. */
+  serverId?: string;
+}
+
+/** Sensor list tagged with the active-server epoch it was loaded in. */
+interface SensorState {
+  epoch: number;
+  serverId: string;
+  sensors: MapSensorMarker[];
+  smartAlarms: { id: string; label: string }[];
+}
+
+interface PendingSensorPoint {
+  x: number;
+  y: number;
+  /** Server and epoch the point was placed on; used as the write precondition. */
+  serverId: string;
+  epoch: number;
+}
+
+const NO_SENSORS: MapSensorMarker[] = [];
+const NO_ALARMS: { id: string; label: string }[] = [];
+
+
+function sensorUrl(serverId: string, id?: string): string {
+  return `/servers/active/map/sensors${id ? `/${encodeURIComponent(id)}` : ""}?serverId=${encodeURIComponent(serverId)}`;
 }
 
 const DEFAULT_LAYERS: MapLayers = {
@@ -86,6 +121,164 @@ export function MapPage() {
   const [automationBase, setAutomationBase] = useState<AutomationBaseSettings | null>(null);
   const [setBaseMode, setSetBaseMode] = useState(() => searchParams.get("setBase") === "1");
   const [pendingBasePoint, setPendingBasePoint] = useState<{ x: number; y: number } | null>(null);
+
+  const [sensorState, setSensorState] = useState<SensorState | null>(null);
+  const [sensorError, setSensorError] = useState<string | null>(null);
+  const [mapIdentity, setMapIdentity] = useState<{ epoch: number; serverId: string } | null>(null);
+  const [pendingSensor, setPendingSensor] = useState<PendingSensorPoint | null>(null);
+  const [showSensors, setShowSensors] = useState(true);
+  /** Epoch for which the map and sensor list named different servers. Never unlocked by a later match. */
+  const [mismatchEpoch, setMismatchEpoch] = useState<number | null>(null);
+  const epochRef = useRef(epoch);
+  epochRef.current = epoch;
+
+  // Synchronously drop everything tied to the previous server in the same render the
+  // epoch changes, so no frame shows A's sensors, pending form or selection over B.
+  const [seenEpoch, setSeenEpoch] = useState(epoch);
+  if (seenEpoch !== epoch) {
+    setSeenEpoch(epoch);
+    setSensorState(null);
+    setSensorError(null);
+    setMapIdentity(null);
+    setPendingSensor(null);
+    setSelection(null);
+  }
+
+  // Sensors may be drawn or edited only when the list's server matches the rendered map's.
+  const sensorsMatchMap =
+    sensorState != null &&
+    mapIdentity != null &&
+    sensorState.epoch === epoch &&
+    mapIdentity.epoch === epoch &&
+    sensorState.serverId === mapIdentity.serverId;
+  const matchedSensors = sensorsMatchMap ? sensorState.sensors : NO_SENSORS;
+  const matchedAlarms = sensorsMatchMap ? sensorState.smartAlarms : NO_ALARMS;
+  const visibleSensors = showSensors ? matchedSensors : NO_SENSORS;
+  // Both responses name a server and the names differ: the overlay and automation endpoints
+  // carry no identity, so nothing on this page can be trusted. Latch for this epoch (a later
+  // matching response must not unlock it); a local server change or a reload resets it.
+  const idsDiffer =
+    sensorState != null &&
+    mapIdentity != null &&
+    sensorState.epoch === epoch &&
+    mapIdentity.epoch === epoch &&
+    sensorState.serverId !== mapIdentity.serverId;
+  if (idsDiffer && mismatchEpoch !== epoch) setMismatchEpoch(epoch);
+  const mapMismatch = mismatchEpoch === epoch;
+  // Recent linked-alarm activity: polled only while the sensor layer is shown on a matched,
+  // unlatched map and some marker has a saved link. The key restarts the poll (and drops late
+  // results) on a server epoch/identity change or any link edit.
+  const activityKey = `${epoch}|${sensorState?.serverId ?? ""}|${sensorLinkSignature(matchedSensors)}`;
+  const recentAlarmLinks = useSensorActivity(
+    !isDemoMode() &&
+      !mapMismatch &&
+      sensorsMatchMap &&
+      showSensors &&
+      matchedSensors.some((s) => s.alarmEntityDbId != null),
+    sensorState?.serverId ?? null,
+    activityKey,
+  );
+  const canPlaceSensor = sensorsMatchMap && !isDemoMode();
+  const activePendingSensor =
+    pendingSensor != null &&
+    sensorsMatchMap &&
+    pendingSensor.epoch === epoch &&
+    pendingSensor.serverId === sensorState.serverId
+      ? pendingSensor
+      : null;
+
+  useEffect(() => {
+    let cancelled = false;
+    const requestEpoch = epoch;
+    void apiFetch<MapSensorListResponse>("/servers/active/map/sensors")
+      .then((res) => {
+        if (cancelled || epochRef.current !== requestEpoch) return;
+        setSensorError(null);
+        setSensorState({
+          epoch: requestEpoch,
+          serverId: res.serverId,
+          sensors: res.sensors,
+          smartAlarms: res.smartAlarms,
+        });
+      })
+      .catch((err) => {
+        if (cancelled || epochRef.current !== requestEpoch) return;
+        setSensorState(null);
+        setSensorError(err instanceof Error ? err.message : "Sensors unavailable");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [epoch]);
+
+  // On a mismatch, clear the cached map, overlays and settings so a reload starts clean.
+  useEffect(() => {
+    if (!mapMismatch) return;
+    invalidateApiCache(MAP_DATA_PATH);
+    invalidateApiCache(MAP_OVERLAYS_PATH);
+    invalidateApiCache("/automation-settings");
+  }, [mapMismatch]);
+
+  const discardPendingSensor = useCallback(() => {
+    setPendingSensor(null);
+    setSelection((sel) => (sel?.kind === "pendingSensor" ? null : sel));
+  }, []);
+
+  const savePendingSensor = useCallback(
+    async (input: NewSensorInput) => {
+      if (!activePendingSensor) return;
+      const { serverId, epoch: placedEpoch, x, y } = activePendingSensor;
+      const created = await apiFetch<MapSensorMarker>(sensorUrl(serverId), {
+        method: "POST",
+        body: JSON.stringify({ ...input, x, y }),
+      });
+      // A switch (including A -> B -> A) while the request was in flight: ignore the result.
+      if (epochRef.current !== placedEpoch) return;
+      setSensorState((prev) =>
+        prev && prev.epoch === placedEpoch && prev.serverId === serverId
+          ? { ...prev, sensors: [...prev.sensors, created] }
+          : prev,
+      );
+      setPendingSensor(null);
+      setShowSensors(true);
+      setSelection({ kind: "sensor", sensorId: created.id });
+    },
+    [activePendingSensor],
+  );
+
+  const patchSensor = useCallback(
+    async (sensorId: string, patch: SensorPatch) => {
+      if (!sensorState || !sensorsMatchMap) return;
+      const { serverId, epoch: stateEpoch } = sensorState;
+      const updated = await apiFetch<MapSensorMarker>(sensorUrl(serverId, sensorId), {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      if (epochRef.current !== stateEpoch) return;
+      setSensorState((prev) =>
+        prev && prev.epoch === stateEpoch && prev.serverId === serverId
+          ? { ...prev, sensors: prev.sensors.map((s) => (s.id === updated.id ? updated : s)) }
+          : prev,
+      );
+    },
+    [sensorState, sensorsMatchMap],
+  );
+
+  const deleteSensor = useCallback(
+    async (sensorId: string) => {
+      if (!sensorState || !sensorsMatchMap) return;
+      const { serverId, epoch: stateEpoch } = sensorState;
+      await apiFetch(sensorUrl(serverId, sensorId), { method: "DELETE" });
+      if (epochRef.current !== stateEpoch) return;
+      setSensorState((prev) =>
+        prev && prev.epoch === stateEpoch && prev.serverId === serverId
+          ? { ...prev, sensors: prev.sensors.filter((s) => s.id !== sensorId) }
+          : prev,
+      );
+      setSelection((sel) => (sel?.kind === "sensor" && sel.sensorId === sensorId ? null : sel));
+    },
+    [sensorState, sensorsMatchMap],
+  );
 
   useEffect(() => {
     void apiFetch<{ automationBase: AutomationBaseSettings }>("/automation-settings")
@@ -184,6 +377,11 @@ export function MapPage() {
       fetchedAt: number,
     ) => {
       setMapImage(data.map);
+      setMapIdentity(
+        typeof data.serverId === "string" && data.serverId
+          ? { epoch, serverId: data.serverId }
+          : null,
+      );
       setTransform(data.transform);
       setTeam(data.team);
       setMonuments(data.monuments);
@@ -193,6 +391,8 @@ export function MapPage() {
       setError(null);
     };
 
+    // Late responses from a previous epoch (including A -> B -> A) must not apply.
+    let cancelled = false;
     const cachedMap = peekApiCache<MapPayload>(MAP_DATA_PATH);
     const cachedOverlays = peekApiCache<MapOverlaysResponse>(MAP_OVERLAYS_PATH);
     if (cachedMap) {
@@ -202,6 +402,9 @@ export function MapPage() {
         cachedMap.fetchedAt,
       );
       setLoading(false);
+      // Cached paint is kept, but a payload that cannot name its server must be re-read from
+      // the network (the cache would otherwise keep serving it for its whole TTL).
+      if (!cachedMap.value.serverId) invalidateApiCache(MAP_DATA_PATH);
     } else {
       setLoading(true);
       setMapImage(null);
@@ -219,14 +422,21 @@ export function MapPage() {
         pins: [],
       })),
     ])
-      .then(([data, overlays]) => applyMapData(data, overlays, Date.now()))
+      .then(([data, overlays]) => {
+        if (!cancelled) applyMapData(data, overlays, Date.now());
+      })
       .catch((err: Error) => {
-        if (!cachedMap) setError(err.message);
+        if (!cancelled && !cachedMap) setError(err.message);
       })
       .finally(() => {
+        if (cancelled) return;
         setLoading(false);
         setRefreshing(false);
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, [epoch]);
 
   const procgenReady = procgenStatus?.parseStatus === "ready";
@@ -371,6 +581,12 @@ export function MapPage() {
   }, [annotateTool, discardPendingDrawing]);
 
   useEffect(() => {
+    if (!annotateMode || annotateTool !== "sensor" || !canSwitch) {
+      discardPendingSensor();
+    }
+  }, [annotateMode, annotateTool, canSwitch, discardPendingSensor]);
+
+  useEffect(() => {
     if (!setBaseMode) return;
     setAnnotateMode(false);
   }, [setBaseMode]);
@@ -445,6 +661,19 @@ export function MapPage() {
             >
               Pin
             </button>
+            <button
+              type="button"
+              className={`btn-secondary${annotateTool === "sensor" ? " active" : ""}`}
+              disabled={!canPlaceSensor}
+              title={
+                canPlaceSensor
+                  ? "Place an HBHF or seismic sensor with its configured range"
+                  : "Sensors are unavailable until this server's sensor list has loaded"
+              }
+              onClick={() => setAnnotateTool("sensor")}
+            >
+              Sensor
+            </button>
             {annotateTool === "pen" && pendingDrawing == null && (
               <div className="map-annotate-colors" role="group" aria-label="Stroke color">
                 {MAP_DRAWING_COLORS.map((option) => (
@@ -499,7 +728,17 @@ export function MapPage() {
     });
   }, [memberParam, mapReady, teamOnMap]);
 
-  const mapContent =
+  const mapContent = mapMismatch ? (
+    <div className="alert alert-error" role="alert">
+      <p>
+        The map and the sensor list report different servers, so the map is not shown. The active
+        server may have changed in another browser tab.
+      </p>
+      <button type="button" className="btn-secondary" onClick={() => window.location.reload()}>
+        Reload map
+      </button>
+    </div>
+  ) :
     mapReady && mapTransform ? (
       <div className="map-layout" ref={mapLayoutRef}>
         <MapLayersPanel
@@ -536,10 +775,29 @@ export function MapPage() {
           onAutomationBaseRadiusChange={(meters) =>
             void saveAutomationBase(proximityRadiusPatch(meters))
           }
+          sensors={matchedSensors}
+          recentAlarmLinks={recentAlarmLinks}
+          showSensors={showSensors}
+          onShowSensorsChange={setShowSensors}
+          sensorStatus={
+            sensorError
+              ? `Sensors unavailable: ${sensorError}`
+              : !sensorsMatchMap && !isDemoMode()
+                ? "Loading sensors for this server…"
+                : null
+          }
+          onSelectSensor={(sensorId) => {
+            const sensor = matchedSensors.find((s) => s.id === sensorId);
+            setSelection({ kind: "sensor", sensorId });
+            if (sensor) {
+              setFocusTarget({ worldX: sensor.x, worldY: sensor.y, nonce: Date.now() });
+            }
+          }}
         />
         <div className="map-layout-main">
           {mapViewMode === "3d" && procgenReady ? (
             <Map3DView
+              key={epoch}
               worldSize={worldSize}
               mapImageSrc={mapImageSrc}
               transform={mapTransform}
@@ -548,6 +806,9 @@ export function MapPage() {
               layers={layers}
               drawings={drawings}
               pins={pins}
+              sensors={visibleSensors}
+              recentAlarmLinks={recentAlarmLinks}
+              expectedServerId={mapIdentity?.epoch === epoch ? mapIdentity.serverId : null}
               showTeamOverlays={showTeamOverlays}
               procgenLayers={procgenLayers}
               procgenPaths={procgenPaths}
@@ -657,6 +918,23 @@ export function MapPage() {
                 setPendingBasePoint({ x: point.x, y: point.y });
                 setSelection({ kind: "pendingBase" });
               }}
+              sensors={visibleSensors}
+              recentAlarmLinks={recentAlarmLinks}
+              selectedSensorId={selection?.kind === "sensor" ? selection.sensorId : null}
+              onSelectSensor={(sensor) => setSelection({ kind: "sensor", sensorId: sensor.id })}
+              canPlaceSensor={canPlaceSensor}
+              hasPendingSensor={activePendingSensor != null}
+              pendingSensor={activePendingSensor}
+              onPendingSensor={(point) => {
+                if (!sensorState) return;
+                setPendingSensor({
+                  x: point.x,
+                  y: point.y,
+                  serverId: sensorState.serverId,
+                  epoch: sensorState.epoch,
+                });
+                setSelection({ kind: "pendingSensor" });
+              }}
             />
           </MapViewport>
           )}
@@ -679,6 +957,10 @@ export function MapPage() {
             }
             if (selection?.kind === "pendingBase") {
               exitSetBaseMode();
+              return;
+            }
+            if (selection?.kind === "pendingSensor") {
+              discardPendingSensor();
               return;
             }
             setSelection(null);
@@ -711,6 +993,15 @@ export function MapPage() {
           serverBaseRadiusMeters={resolveProximityRadiusMeters(automationBase ?? undefined)}
           onConfirmPendingBase={(label, radiusMeters) => confirmPendingBase(label, radiusMeters)}
           onDiscardPendingBase={exitSetBaseMode}
+          sensors={matchedSensors}
+          recentAlarmLinks={recentAlarmLinks}
+          smartAlarms={matchedAlarms}
+          canEditSensors={canSwitch && sensorsMatchMap && !isDemoMode()}
+          pendingSensor={activePendingSensor}
+          onSensorSave={patchSensor}
+          onSensorDelete={deleteSensor}
+          onPendingSensorSave={savePendingSensor}
+          onPendingSensorDiscard={discardPendingSensor}
         />
       </div>
     ) : loading ? (
@@ -753,7 +1044,7 @@ export function MapPage() {
 
       {error && <div className="alert alert-error">{error}</div>}
 
-      {setBaseMode && canAdmin && (
+      {setBaseMode && canAdmin && !mapMismatch && (
         <div className="alert alert-info map-set-base-banner">
           Click the map to place the server automation base. The blue zone shows the current proximity radius
           {resolvedAutomationBase

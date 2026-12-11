@@ -1,10 +1,10 @@
 import { eq } from "drizzle-orm";
 import type { Database } from "@rusttools/db";
-import { mapDrawings, mapPins } from "@rusttools/db";
+import { mapDrawings, mapPins, mapSensorMarkers } from "@rusttools/db";
 import { deleteAutomationRulesReferencingMapPin } from "./automation-rule-cleanup.js";
 import { deletePinScreenshotIfExists } from "./map-pin-storage.js";
 
-/** Clear map drawings, pins, and all pin screenshot files for a server. */
+/** Clear map drawings, pins, sensor markers, and all pin screenshot files for a server. */
 export async function clearMapAnnotationsForServer(db: Database, serverId: string): Promise<void> {
   const pins = await db
     .select({ id: mapPins.id, screenshotPath: mapPins.screenshotPath })
@@ -22,4 +22,5 @@ export async function clearMapAnnotationsForServer(db: Database, serverId: strin
 
   await db.delete(mapDrawings).where(eq(mapDrawings.serverId, serverId));
   await db.delete(mapPins).where(eq(mapPins.serverId, serverId));
+  await db.delete(mapSensorMarkers).where(eq(mapSensorMarkers.serverId, serverId));
 }

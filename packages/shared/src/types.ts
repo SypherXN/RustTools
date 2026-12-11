@@ -81,6 +81,11 @@ export interface ApiHealth {
 // Event bus types for extensibility
 export type RustPlusEvent =
   | { type: "entityChanged"; serverId: string; entityId: number; payload: unknown }
+  /**
+   * A first entity subscription answered. `info` is the raw AppEntityInfo, `epoch` the manager's
+   * connection epoch when the request was sent (consumers must drop it if the epoch moved).
+   */
+  | { type: "entityBaseline"; serverId: string; entityId: number; epoch: number; info: unknown }
   | { type: "connectionLost"; serverId: string; reason: string }
   | { type: "connectionRestored"; serverId: string }
   | {

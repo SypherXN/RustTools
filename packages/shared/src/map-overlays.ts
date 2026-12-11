@@ -43,3 +43,39 @@ export interface MapOverlaysResponse {
   drawings: MapDrawingStroke[];
   pins: MapPin[];
 }
+
+export type MapSensorKind = "hbhf" | "seismic";
+
+export interface MapSensorMarker {
+  id: string;
+  kind: MapSensorKind;
+  label: string;
+  x: number;
+  y: number;
+  radiusMeters: number;
+  alarmEntityDbId: string | null;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MapSensorListResponse {
+  serverId: string;
+  sensors: MapSensorMarker[];
+  smartAlarms: { id: string; label: string }[];
+}
+
+/** How long a confirmed alarm rising edge stays visible on the map. */
+export const MAP_SENSOR_ACTIVITY_WINDOW_MS = 60_000;
+
+export interface MapSensorActivityEntry {
+  markerId: string;
+  alarmEntityDbId: string;
+  roseAt: number;
+}
+
+export interface MapSensorActivityResponse {
+  serverId: string;
+  asOf: number;
+  activity: MapSensorActivityEntry[];
+}

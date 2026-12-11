@@ -35,7 +35,7 @@ export async function executeDataReset(
       if (!serverId) return { scope, detail: "No active server — nothing to clear" };
       await clearMapAnnotationsForServer(db, serverId);
       await clearAutomationBaseMapPin(db, serverId);
-      return { scope, detail: "Cleared map drawings, pins, and pin screenshots" };
+      return { scope, detail: "Cleared map drawings, pins, sensor markers, and pin screenshots" };
     }
     case "automation_rules": {
       if (!serverId) return { scope, detail: "No active server — nothing to clear" };

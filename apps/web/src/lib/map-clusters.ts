@@ -17,6 +17,8 @@ export type MapSelection =
   | MarkerSelection
   | { kind: "pin"; pinId: string }
   | { kind: "drawing"; drawingId: string }
+  | { kind: "sensor"; sensorId: string }
+  | { kind: "pendingSensor" }
   | { kind: "pendingPin" }
   | { kind: "pendingDrawing" }
   | { kind: "pendingBase" }

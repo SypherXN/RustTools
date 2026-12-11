@@ -1,6 +1,10 @@
 import { useState, type ReactNode } from "react";
 import { formatMonumentRecyclers, formatProximityRadiusMeters, formatWorldCoords, formatRustGameDataLabel, getCctvForMonument, getMonumentInfo, CCTV_STREAMING_DISCLAIMER } from "@rusttools/shared";
-import type { MapDrawingPoint, MapDrawingStroke, MapPin, MapOverlaysResponse } from "@rusttools/shared";
+import type { MapDrawingPoint, MapDrawingStroke, MapPin, MapOverlaysResponse, MapSensorKind, MapSensorMarker } from "@rusttools/shared";
+import { formatSensorRadius, MAP_SENSOR_STYLES, mapSensorStyle } from "../lib/map-sensor-style";
+import { isSensorAlarmRecent, SENSOR_RECENT_NOTE } from "../lib/map-sensor-activity";
+
+const NO_RECENT_LINKS: ReadonlySet<string> = new Set();
 import { MAP_DRAWING_COLORS } from "@rusttools/shared";
 import { apiFetch, apiUpload } from "../lib/api";
 import { invalidateApiCache } from "../lib/api-cache";
@@ -41,6 +45,35 @@ interface MapDetailPanelProps {
   serverBaseRadiusMeters?: number;
   onConfirmPendingBase?: (label: string, radiusMeters: number) => void;
   onDiscardPendingBase?: () => void;
+  sensors?: MapSensorMarker[];
+  recentAlarmLinks?: ReadonlySet<string>;
+  smartAlarms?: SensorAlarmOption[];
+  canEditSensors?: boolean;
+  pendingSensor?: { x: number; y: number } | null;
+  /** Resolves on success; throws with a user-readable message on failure. */
+  onSensorSave?: (sensorId: string, patch: SensorPatch) => Promise<void>;
+  onSensorDelete?: (sensorId: string) => Promise<void>;
+  onPendingSensorSave?: (input: NewSensorInput) => Promise<void>;
+  onPendingSensorDiscard?: () => void;
+}
+
+export interface SensorAlarmOption {
+  id: string;
+  label: string;
+}
+
+export interface SensorPatch {
+  label?: string;
+  radiusMeters?: number;
+  /** Omit = unchanged, null = unlink. */
+  alarmEntityDbId?: string | null;
+}
+
+export interface NewSensorInput {
+  kind: MapSensorKind;
+  label: string;
+  radiusMeters: number;
+  alarmEntityDbId: string | null;
 }
 
 function formatCoords(x: number, y: number, worldSize: number): string {
@@ -499,6 +532,277 @@ function DrawingDetails({
   );
 }
 
+const SENSOR_RANGE_HELP: Record<MapSensorKind, string> = {
+  seismic:
+    "Facepunch's stock seismic sensor range is 1–30 m. Enter the range you set in game; this map does not assume one.",
+  hbhf:
+    "HBHF range is adjustable in game and depends on line of sight. Enter the range you set; this map does not assume one.",
+};
+
+const SENSOR_RANGE_DISCLAIMER =
+  "Configured horizontal range in meters. It is not a terrain or line-of-sight simulation and does not guarantee what triggers the device.";
+
+/** Parse a user-typed radius. Blank, non-finite and non-positive values are rejected. */
+function parseRadiusInput(value: string): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function SensorAlarmSelect({
+  value,
+  options,
+  onChange,
+  linkedMissing,
+}: {
+  value: string;
+  options: SensorAlarmOption[];
+  onChange: (value: string) => void;
+  linkedMissing?: boolean;
+}) {
+  return (
+    <label>
+      Linked Smart Alarm <span className="muted">(optional)</span>
+      <select value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">No linked alarm</option>
+        {linkedMissing && <option value={value}>Unavailable alarm (keep link)</option>}
+        {options.map((alarm) => (
+          <option key={alarm.id} value={alarm.id}>
+            {alarm.label}
+          </option>
+        ))}
+      </select>
+      <span className="muted">
+        A saved association only. It does not show activity or which sensor fired.
+      </span>
+    </label>
+  );
+}
+
+function PendingSensorCreate({
+  point,
+  worldSize,
+  alarms,
+  onSave,
+  onDiscard,
+}: {
+  point: { x: number; y: number };
+  worldSize: number;
+  alarms: SensorAlarmOption[];
+  onSave: (input: NewSensorInput) => Promise<void>;
+  onDiscard: () => void;
+}) {
+  const [kind, setKind] = useState<MapSensorKind | "">("");
+  const [label, setLabel] = useState("");
+  const [radius, setRadius] = useState("");
+  const [alarmId, setAlarmId] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const radiusMeters = parseRadiusInput(radius);
+  const canSave = kind !== "" && label.trim().length > 0 && radiusMeters != null && !saving;
+
+  const submit = async () => {
+    if (kind === "" || radiusMeters == null || !label.trim() || saving) return;
+    setSaving(true);
+    setFormError(null);
+    try {
+      await onSave({ kind, label: label.trim(), radiusMeters, alarmEntityDbId: alarmId || null });
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "Failed to save sensor");
+      setSaving(false);
+    }
+  };
+
+  return (
+    <>
+      <p className="map-detail-meta">{formatCoords(point.x, point.y, worldSize)}</p>
+      <label>
+        Sensor type
+        <select value={kind} autoFocus onChange={(e) => setKind(e.target.value as MapSensorKind | "")}>
+          <option value="">Choose type…</option>
+          {(Object.keys(MAP_SENSOR_STYLES) as MapSensorKind[]).map((k) => (
+            <option key={k} value={k}>
+              {MAP_SENSOR_STYLES[k].glyph} {MAP_SENSOR_STYLES[k].label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>
+        Label
+        <input
+          value={label}
+          placeholder="e.g. Front door"
+          onChange={(e) => setLabel(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && canSave) void submit();
+            if (e.key === "Escape") onDiscard();
+          }}
+        />
+      </label>
+      <label>
+        Range (m)
+        <input
+          type="number"
+          inputMode="decimal"
+          min={0}
+          step="any"
+          value={radius}
+          placeholder="Enter your in-game range"
+          onChange={(e) => setRadius(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && canSave) void submit();
+            if (e.key === "Escape") onDiscard();
+          }}
+        />
+        <span className="muted">{kind ? SENSOR_RANGE_HELP[kind] : "Choose a type for range help."}</span>
+      </label>
+      {radius.trim() !== "" && radiusMeters == null && (
+        <p className="muted" role="alert">Range must be a number above 0.</p>
+      )}
+      <SensorAlarmSelect value={alarmId} options={alarms} onChange={setAlarmId} />
+      {formError && <p className="alert alert-error" role="alert">{formError}</p>}
+      <div className="map-detail-actions">
+        <button type="button" className="btn-secondary" onClick={onDiscard}>
+          Discard
+        </button>
+        <button type="button" disabled={!canSave} onClick={() => void submit()}>
+          {saving ? "Saving…" : "Place sensor"}
+        </button>
+      </div>
+    </>
+  );
+}
+
+function SensorDetails({
+  sensor,
+  worldSize,
+  alarms,
+  alarmRecent,
+  canEdit,
+  onSave,
+  onDelete,
+}: {
+  sensor: MapSensorMarker;
+  worldSize: number;
+  alarms: SensorAlarmOption[];
+  alarmRecent?: boolean;
+  canEdit?: boolean;
+  onSave?: (sensorId: string, patch: SensorPatch) => Promise<void>;
+  onDelete?: (sensorId: string) => Promise<void>;
+}) {
+  const style = mapSensorStyle(sensor.kind);
+  const [label, setLabel] = useState(sensor.label);
+  const [radius, setRadius] = useState(String(sensor.radiusMeters));
+  const [alarmId, setAlarmId] = useState(sensor.alarmEntityDbId ?? "");
+  const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const linked = alarms.find((a) => a.id === sensor.alarmEntityDbId);
+  const radiusMeters = parseRadiusInput(radius);
+  const canSave = label.trim().length > 0 && radiusMeters != null && !busy;
+
+  const save = async () => {
+    if (!onSave || radiusMeters == null || !label.trim()) return;
+    const patch: SensorPatch = {};
+    if (label.trim() !== sensor.label) patch.label = label.trim();
+    if (radiusMeters !== sensor.radiusMeters) patch.radiusMeters = radiusMeters;
+    const nextAlarm = alarmId || null;
+    if (nextAlarm !== sensor.alarmEntityDbId) patch.alarmEntityDbId = nextAlarm;
+    if (Object.keys(patch).length === 0) return;
+    setBusy(true);
+    setFormError(null);
+    try {
+      await onSave(sensor.id, patch);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "Failed to save sensor");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    if (!onDelete || busy) return;
+    if (!window.confirm(`Delete sensor "${sensor.label}"?`)) return;
+    setBusy(true);
+    setFormError(null);
+    try {
+      await onDelete(sensor.id);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "Failed to delete sensor");
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <p className="map-detail-badge">
+        <span aria-hidden="true">{style.glyph}</span> {style.label}
+      </p>
+      {alarmRecent && (
+        <p className="alert alert-info" role="status">
+          <strong>⚠ Recent alarm · possible source.</strong> {SENSOR_RECENT_NOTE}
+        </p>
+      )}
+      <p className="map-detail-meta">{formatCoords(sensor.x, sensor.y, worldSize)}</p>
+      <p>
+        Configured range: <strong>{formatSensorRadius(sensor.radiusMeters)}</strong>
+      </p>
+      <p className="muted">{SENSOR_RANGE_DISCLAIMER}</p>
+      {canEdit ? (
+        <>
+          <label>
+            Label
+            <input value={label} onChange={(e) => setLabel(e.target.value)} />
+          </label>
+          <label>
+            Range (m)
+            <input
+              type="number"
+              inputMode="decimal"
+              min={0}
+              step="any"
+              value={radius}
+              onChange={(e) => setRadius(e.target.value)}
+            />
+            <span className="muted">{SENSOR_RANGE_HELP[sensor.kind]}</span>
+          </label>
+          {radius.trim() !== "" && radiusMeters == null && (
+            <p className="muted" role="alert">Range must be a number above 0.</p>
+          )}
+          <SensorAlarmSelect
+            value={alarmId}
+            options={alarms}
+            onChange={setAlarmId}
+            linkedMissing={Boolean(alarmId) && !alarms.some((a) => a.id === alarmId)}
+          />
+          {formError && <p className="alert alert-error" role="alert">{formError}</p>}
+          <div className="map-detail-actions">
+            <button type="button" disabled={!canSave} onClick={() => void save()}>
+              {busy ? "Saving…" : "Save changes"}
+            </button>
+            {onDelete && (
+              <button type="button" className="btn-secondary map-pin-delete" disabled={busy} onClick={() => void remove()}>
+                Delete sensor
+              </button>
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          <p>
+            Linked Smart Alarm:{" "}
+            {sensor.alarmEntityDbId ? (linked?.label ?? "Alarm no longer available") : "None"}
+          </p>
+          <p className="muted">{SENSOR_RANGE_HELP[sensor.kind]}</p>
+        </>
+      )}
+      <p className="muted">Added by {sensor.createdBy}</p>
+    </>
+  );
+}
+
 function ClusterDetails({
   selection,
   worldSize,
@@ -561,6 +865,15 @@ export function MapDetailPanel({
   serverBaseRadiusMeters = 150,
   onConfirmPendingBase,
   onDiscardPendingBase,
+  sensors = [],
+  recentAlarmLinks = NO_RECENT_LINKS,
+  smartAlarms = [],
+  canEditSensors,
+  pendingSensor,
+  onSensorSave,
+  onSensorDelete,
+  onPendingSensorSave,
+  onPendingSensorDiscard,
 }: MapDetailPanelProps) {
   if (!selection) {
     return (
@@ -669,6 +982,43 @@ export function MapDetailPanel({
           onColorChange={(color) => onPendingDrawingColorChange?.(color)}
           onSave={(label, color) => onPendingDrawingSave?.(label, color)}
           onDiscard={() => onPendingDrawingDiscard?.()}
+        />
+      );
+    }
+  } else if (selection.kind === "sensor") {
+    const sensor = sensors.find((s) => s.id === selection.sensorId);
+    if (!sensor) {
+      body = <p className="muted">Sensor not found.</p>;
+    } else {
+      title = sensor.label;
+      body = (
+        <SensorDetails
+          key={sensor.id}
+          sensor={sensor}
+          worldSize={worldSize}
+          alarms={smartAlarms}
+          alarmRecent={isSensorAlarmRecent(sensor, recentAlarmLinks)}
+          canEdit={canEditSensors}
+          onSave={onSensorSave}
+          onDelete={onSensorDelete}
+        />
+      );
+    }
+  } else if (selection.kind === "pendingSensor") {
+    if (!pendingSensor) {
+      body = <p className="muted">Sensor placement cancelled.</p>;
+    } else {
+      title = "New sensor";
+      body = (
+        <PendingSensorCreate
+          key={`${pendingSensor.x},${pendingSensor.y}`}
+          point={pendingSensor}
+          worldSize={worldSize}
+          alarms={smartAlarms}
+          onSave={async (input) => {
+            await onPendingSensorSave?.(input);
+          }}
+          onDiscard={() => onPendingSensorDiscard?.()}
         />
       );
     }
